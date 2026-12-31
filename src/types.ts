@@ -55,6 +55,18 @@ export interface PublicIpv6Info {
   note: string;
 }
 
+export interface GoogleRegionInfo {
+  status: "normal" | "sent_to_cn" | "mismatch" | "unknown" | string;
+  label: string;
+  detail: string;
+  google_country: string | null;
+  google_flag: string;
+  youtube_gl: string | null;
+  google_home_country: string | null;
+  youtube_premium_blocked: boolean;
+  latency_ms: number | null;
+}
+
 export interface IpPurityInfo {
   ip: string;
   purity_score: number;
@@ -129,6 +141,7 @@ export interface IpSnapshot {
   proxy_detection: ProxyDetectionResult;
   detected_tools: DetectedProxyTool[];
   public_ipv6: PublicIpv6Info;
+  google_region: GoogleRegionInfo;
   ip_purity: IpPurityInfo | null;
   node_quality: NodeQualityInfo | null;
   dns: DnsInfo;

@@ -17,8 +17,9 @@
   - 并发探测直连与代理/全球公网 IPv6（`api-ipv6.ip.sb` / `api6.ipify.org` / `v6.ident.me`），并在局域网卡片中突出展示本地 IPv6。
 - **IP 纯净度与风险画像**：
   - 并发聚合 `IPPure`、`ProxyCheck`、`IPQuery` 多源评分，综合计算纯净度与风险分，标注住宅 / 商业 / 机房 / 移动网络、原生 / 广播 IP 及 VPN / Proxy / Tor 风险标记。
-- **代理节点质量测速**：
+- **代理节点质量测速与 Google 送中检测**：
   - 并发探测 `Google`、`Cloudflare`、`YouTube`、`ChatGPT` 可达性与延迟，给出节点质量评级（极佳 / 良好 / 一般 / 较差）。
+  - 通过 `YouTube` 地区码（`INNERTUBE_CONTEXT_GL`）与 `Google` 首页区域域交叉校验出口国家，自动识别 **疑似已送中（海外节点被定位为 CN）** 与 **Google 定位漂移**。
 - **DNS 出口与泄漏检测**：
   - 读取本机 DNS 配置并标注常见服务商（Clash Fake-IP、Tailscale MagicDNS、Cloudflare、Google、阿里 DNS、腾讯 DNSPod、内网 DNS 等）。
   - 探测出口 DNS 解析器（`edns.ip-api.com`），当代理出口在海外而 DNS 由国内运营商解析时提示「疑似 DNS 泄漏」。

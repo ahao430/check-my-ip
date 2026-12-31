@@ -333,6 +333,65 @@ body,
   margin-top: 7px;
 }
 
+.google-region-row {
+  margin-top: 7px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.google-region-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.google-region-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.google-region-latency {
+  font-size: 10px;
+  opacity: 0.78;
+  font-variant-numeric: tabular-nums;
+}
+
+.google-region-detail {
+  margin-top: 2px;
+  font-size: 10px;
+  opacity: 0.88;
+  line-height: 1.3;
+}
+
+.google-normal {
+  background: var(--green-soft);
+  border-color: rgba(16, 185, 129, 0.24);
+  color: var(--green);
+}
+
+.google-sent_to_cn {
+  background: var(--red-soft);
+  border-color: rgba(239, 68, 68, 0.35);
+  color: var(--red);
+}
+
+.google-mismatch {
+  background: var(--amber-soft);
+  border-color: rgba(245, 158, 11, 0.3);
+  color: var(--amber);
+}
+
+.google-unknown {
+  background: var(--bg);
+  color: var(--text-muted);
+}
+
 .card-head {
   display: flex;
   align-items: center;

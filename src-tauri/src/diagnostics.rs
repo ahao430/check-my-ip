@@ -1,4 +1,4 @@
-use crate::ip::{parse_ipsb_json, GeoIpInfo, SystemProxyInfo};
+use crate::ip::{country_code_to_flag, parse_ipsb_json, GeoIpInfo, SystemProxyInfo};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -94,6 +94,20 @@ pub struct PublicIpv6Info {
     pub direct: Option<GeoIpInfo>,
     pub proxy: Option<GeoIpInfo>,
     pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GoogleRegionInfo {
+    /// One of: "normal" | "sent_to_cn" | "mismatch" | "unknown"
+    pub status: String,
+    pub label: String,
+    pub detail: String,
+    pub google_country: Option<String>,
+    pub google_flag: String,
+    pub youtube_gl: Option<String>,
+    pub google_home_country: Option<String>,
+    pub youtube_premium_blocked: bool,
+    pub latency_ms: Option<u64>,
 }
 
 // ---------- Proxy Tool Detection ----------
@@ -1124,6 +1138,274 @@ pub async fn fetch_public_ipv6(direct_client: &Client, global_client: &Client) -
     }
 }
 
+// ---------- Google / YouTube Region & "Sent to China" Detection ----------
+
+fn extract_quoted_cc(haystack: &str, key_prefix: &str) -> Option<String> {
+    let mut rest = haystack;
+    while let Some(pos) = rest.find(key_prefix) {
+        let after = &rest[pos + key_prefix.len()..];
+        let bytes = after.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b'"'
+        {
+            return Some(format!(
+                "{}{}",
+                (bytes[0] as char).to_ascii_uppercase(),
+                (bytes[1] as char).to_ascii_uppercase()
+            ));
+        }
+        rest = after;
+    }
+    None
+}
+
+fn normalize_cc(raw: &str) -> Option<String> {
+    if raw.len() != 2 || !raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let upper = raw.to_ascii_uppercase();
+    if upper == "UK" {
+        Some("GB".to_string())
+    } else {
+        Some(upper)
+    }
+}
+
+pub fn parse_youtube_region(html: &str) -> (Option<String>, bool) {
+    let gl = extract_quoted_cc(html, "\"INNERTUBE_CONTEXT_GL\":\"")
+        .or_else(|| extract_quoted_cc(html, "\"GL\":\""))
+        .or_else(|| extract_quoted_cc(html, "\"countryCode\":\""));
+    let blocked = html
+        .to_ascii_lowercase()
+        .contains("youtube premium is not available in your country");
+    (gl, blocked)
+}
+
+pub fn parse_google_home_country(html: &str, final_url: &str) -> Option<String> {
+    let final_lower = final_url.to_ascii_lowercase();
+    if final_lower.contains("://www.google.cn") || final_lower.contains("://google.cn") {
+        return Some("CN".to_string());
+    }
+    let html_lower = html.to_ascii_lowercase();
+    if html_lower.contains("https://www.google.cn/") || html_lower.contains("http://www.google.cn/")
+    {
+        return Some("CN".to_string());
+    }
+
+    // Parse /intl/<lang>_<cc>/ads
+    let mut rest = html_lower.as_str();
+    while let Some(pos) = rest.find("/intl/") {
+        let after = &rest[pos + 6..];
+        if let Some(slash_pos) = after.find("/ads") {
+            let segment = &after[..slash_pos];
+            if segment.len() <= 16 {
+                if let Some((_, cc_part)) = segment.rsplit_once('_') {
+                    if let Some(cc) = normalize_cc(cc_part) {
+                        return Some(cc);
+                    }
+                }
+            }
+        }
+        rest = after;
+    }
+
+    // Parse https://www.google.com.<cc>/intl/ or https://www.google.co.<cc>/intl/
+    for marker in ["https://www.google.com.", "https://www.google.co."] {
+        let mut s = html_lower.as_str();
+        while let Some(pos) = s.find(marker) {
+            let after = &s[pos + marker.len()..];
+            if after.len() >= 8 && after[2..].starts_with("/intl/") {
+                if let Some(cc) = normalize_cc(&after[..2]) {
+                    return Some(cc);
+                }
+            }
+            s = after;
+        }
+    }
+
+    None
+}
+
+pub fn classify_google_region(
+    proxy_country_code: Option<&str>,
+    youtube_gl: Option<String>,
+    google_home_country: Option<String>,
+    youtube_premium_blocked: bool,
+    latency_ms: Option<u64>,
+) -> GoogleRegionInfo {
+    let detected_cn =
+        youtube_gl.as_deref() == Some("CN") || google_home_country.as_deref() == Some("CN");
+    let google_country = if detected_cn {
+        Some("CN".to_string())
+    } else {
+        youtube_gl.clone().or_else(|| google_home_country.clone())
+    };
+    let google_flag = google_country
+        .as_deref()
+        .map(country_code_to_flag)
+        .unwrap_or_else(|| "🌐".to_string());
+
+    let Some(g_cc) = google_country.as_deref() else {
+        return GoogleRegionInfo {
+            status: "unknown".to_string(),
+            label: "未获取到 Google 定位".to_string(),
+            detail: "Google / YouTube 地区探测超时或受限".to_string(),
+            google_country: None,
+            google_flag,
+            youtube_gl,
+            google_home_country,
+            youtube_premium_blocked,
+            latency_ms,
+        };
+    };
+
+    if g_cc == "CN" && proxy_country_code.is_some_and(|c| !c.eq_ignore_ascii_case("CN")) {
+        let p_cc = proxy_country_code.unwrap_or("").to_ascii_uppercase();
+        return GoogleRegionInfo {
+            status: "sent_to_cn".to_string(),
+            label: "疑似已送中 (Google: CN)".to_string(),
+            detail: format!("节点 IP 位于 {}，但 Google 服务被定位为中国大陆 (CN)", p_cc),
+            google_country,
+            google_flag,
+            youtube_gl,
+            google_home_country,
+            youtube_premium_blocked,
+            latency_ms,
+        };
+    }
+
+    if proxy_country_code.is_some_and(|c| !c.eq_ignore_ascii_case(g_cc)) {
+        let p_cc = proxy_country_code.unwrap_or("").to_ascii_uppercase();
+        return GoogleRegionInfo {
+            status: "mismatch".to_string(),
+            label: format!("Google 定位漂移 ({})", g_cc),
+            detail: format!("节点 IP 位于 {}，Google 服务判定地区为 {}", p_cc, g_cc),
+            google_country,
+            google_flag,
+            youtube_gl,
+            google_home_country,
+            youtube_premium_blocked,
+            latency_ms,
+        };
+    }
+
+    let detail = if youtube_premium_blocked {
+        format!("Google 判定地区 {}（该地区不支持 YouTube Premium）", g_cc)
+    } else {
+        format!("Google / YouTube 判定地区与出口一致 ({})", g_cc)
+    };
+    GoogleRegionInfo {
+        status: "normal".to_string(),
+        label: format!("Google 定位正常 ({})", g_cc),
+        detail,
+        google_country,
+        google_flag,
+        youtube_gl,
+        google_home_country,
+        youtube_premium_blocked,
+        latency_ms,
+    }
+}
+
+async fn fetch_youtube_region_probe(client: &Client) -> (Option<String>, bool, Option<u64>) {
+    let start = Instant::now();
+    let Ok(mut resp) = client
+        .get("https://www.youtube.com/premium")
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    else {
+        return (None, false, None);
+    };
+    if !resp.status().is_success() {
+        return (None, false, Some(start.elapsed().as_millis() as u64));
+    }
+
+    let max_bytes = 512 * 1024;
+    let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut found_gl: Option<String> = None;
+    let mut blocked = false;
+
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        buf.extend_from_slice(&chunk);
+        let text = String::from_utf8_lossy(&buf);
+        let (gl, is_blocked) = parse_youtube_region(&text);
+        if gl.is_some() {
+            found_gl = gl;
+        }
+        if is_blocked {
+            blocked = true;
+        }
+        if found_gl.is_some() && (blocked || buf.len() >= 196 * 1024) {
+            break;
+        }
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+
+    (found_gl, blocked, Some(start.elapsed().as_millis() as u64))
+}
+
+async fn fetch_google_home_probe(client: &Client) -> (Option<String>, Option<u64>) {
+    let start = Instant::now();
+    let Ok(mut resp) = client
+        .get("https://www.google.com/")
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    else {
+        return (None, None);
+    };
+    if !resp.status().is_success() {
+        return (None, Some(start.elapsed().as_millis() as u64));
+    }
+    let final_url = resp.url().to_string();
+
+    let max_bytes = 256 * 1024;
+    let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut found_cc: Option<String> = None;
+
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        buf.extend_from_slice(&chunk);
+        let text = String::from_utf8_lossy(&buf);
+        if let Some(cc) = parse_google_home_country(&text, &final_url) {
+            found_cc = Some(cc);
+            break;
+        }
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+
+    if found_cc.is_none() {
+        let text = String::from_utf8_lossy(&buf);
+        found_cc = parse_google_home_country(&text, &final_url);
+    }
+
+    (found_cc, Some(start.elapsed().as_millis() as u64))
+}
+
+pub async fn fetch_google_region_raw(
+    client: &Client,
+) -> (Option<String>, Option<String>, bool, Option<u64>) {
+    let ((yt_gl, yt_blocked, yt_ms), (g_home_cc, g_ms)) = tokio::join!(
+        fetch_youtube_region_probe(client),
+        fetch_google_home_probe(client)
+    );
+    let latency_ms = match (yt_ms, g_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    (yt_gl, g_home_cc, yt_blocked, latency_ms)
+}
+
 // Keep unused-import safety for Ipv4Addr in case of platform cfgs
 #[allow(dead_code)]
 fn _unused_ipv4_ref(_: Ipv4Addr) {}
@@ -1341,5 +1623,77 @@ resolver #3
         // Must reject IPv4 addresses
         assert!(parse_ipv6_plain_text("1.2.3.4", "ident.me", 10).is_none());
         assert!(parse_ipv6_ipify_json(&json!({"ip": "1.2.3.4"}), 10).is_none());
+    }
+
+    #[test]
+    fn test_parse_youtube_and_google_home_region() {
+        let yt_sg = r#"{"INNERTUBE_CONTEXT_GL":"SG","GL":"SG"}"#;
+        assert_eq!(parse_youtube_region(yt_sg), (Some("SG".to_string()), false));
+
+        let yt_cn_blocked =
+            r#"{"countryCode":"CN"} YouTube Premium is not available in your country"#;
+        assert_eq!(
+            parse_youtube_region(yt_cn_blocked),
+            (Some("CN".to_string()), true)
+        );
+
+        let g_ads_sg = r#"<a href="https://www.google.com/intl/en_sg/ads/?subid=1">Ads</a>"#;
+        assert_eq!(
+            parse_google_home_country(g_ads_sg, "https://www.google.com/"),
+            Some("SG".to_string())
+        );
+
+        let g_jp = r#"<a href="https://www.google.co.jp/intl/en/about/products">Products</a>"#;
+        assert_eq!(
+            parse_google_home_country(g_jp, "https://www.google.com/"),
+            Some("JP".to_string())
+        );
+
+        assert_eq!(
+            parse_google_home_country("", "https://www.google.cn/"),
+            Some("CN".to_string())
+        );
+    }
+
+    #[test]
+    fn test_classify_google_region_sent_to_cn_and_mismatch() {
+        let sent = classify_google_region(
+            Some("US"),
+            Some("CN".to_string()),
+            Some("US".to_string()),
+            true,
+            Some(320),
+        );
+        assert_eq!(sent.status, "sent_to_cn");
+        assert_eq!(sent.google_country.as_deref(), Some("CN"));
+        assert_eq!(sent.google_flag, "🇨🇳");
+
+        let drift = classify_google_region(
+            Some("US"),
+            Some("SG".to_string()),
+            Some("SG".to_string()),
+            false,
+            Some(280),
+        );
+        assert_eq!(drift.status, "mismatch");
+        assert_eq!(drift.google_country.as_deref(), Some("SG"));
+
+        let ok_sg = classify_google_region(
+            Some("SG"),
+            Some("SG".to_string()),
+            Some("SG".to_string()),
+            false,
+            Some(190),
+        );
+        assert_eq!(ok_sg.status, "normal");
+
+        let ok_cn = classify_google_region(
+            Some("CN"),
+            Some("CN".to_string()),
+            Some("CN".to_string()),
+            true,
+            Some(210),
+        );
+        assert_eq!(ok_cn.status, "normal");
     }
 }

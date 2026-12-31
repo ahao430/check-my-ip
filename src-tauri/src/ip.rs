@@ -1,6 +1,7 @@
 use crate::diagnostics::{
-    classify_dns_leak, collect_local_dns, detect_proxy_tools, fetch_dns_exit, fetch_ip_purity,
-    fetch_public_ipv6, measure_node_quality, DetectedProxyTool, DnsInfo, IpPurityInfo,
+    classify_dns_leak, classify_google_region, collect_local_dns, detect_proxy_tools,
+    fetch_dns_exit, fetch_google_region_raw, fetch_ip_purity, fetch_public_ipv6,
+    measure_node_quality, DetectedProxyTool, DnsInfo, GoogleRegionInfo, IpPurityInfo,
     NodeQualityInfo, PublicIpv6Info,
 };
 use reqwest::{redirect::Policy, Client, Proxy};
@@ -75,6 +76,7 @@ pub struct IpSnapshot {
     pub proxy_detection: ProxyDetectionResult,
     pub detected_tools: Vec<DetectedProxyTool>,
     pub public_ipv6: PublicIpv6Info,
+    pub google_region: GoogleRegionInfo,
     pub ip_purity: Option<IpPurityInfo>,
     pub node_quality: Option<NodeQualityInfo>,
     pub dns: DnsInfo,
@@ -96,12 +98,20 @@ pub async fn get_ip_info() -> Result<IpSnapshot, String> {
     let direct_client = build_direct_client()?;
     let global_client = build_proxy_client(system_proxy.effective_url.as_deref())?;
 
-    let (direct_res, proxy_res, public_ipv6, node_quality, dns_exit_res) = tokio::join!(
+    let (
+        direct_res,
+        proxy_res,
+        public_ipv6,
+        node_quality,
+        dns_exit_res,
+        (yt_gl, g_home_cc, yt_blocked, g_latency),
+    ) = tokio::join!(
         fetch_direct_ip_with_client(&direct_client),
         fetch_proxy_ip_with_client(&global_client),
         fetch_public_ipv6(&direct_client, &global_client),
         measure_node_quality(&global_client),
         fetch_dns_exit(&global_client),
+        fetch_google_region_raw(&global_client),
     );
 
     let (direct_ip, direct_error) = match direct_res {
@@ -119,6 +129,14 @@ pub async fn get_ip_info() -> Result<IpSnapshot, String> {
         direct_ip.as_ref(),
         proxy_ip.as_ref(),
         proxy_error.as_deref(),
+    );
+
+    let google_region = classify_google_region(
+        proxy_ip.as_ref().and_then(|g| g.country_code.as_deref()),
+        yt_gl,
+        g_home_cc,
+        yt_blocked,
+        g_latency,
     );
 
     let target_ip_for_purity = proxy_ip
@@ -161,6 +179,7 @@ pub async fn get_ip_info() -> Result<IpSnapshot, String> {
         proxy_detection,
         detected_tools,
         public_ipv6,
+        google_region,
         ip_purity,
         node_quality: Some(node_quality),
         dns,

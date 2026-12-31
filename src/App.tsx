@@ -231,6 +231,7 @@ export default function App() {
     if (!snapshot.public_ipv6.supported) {
       lines.push("公网 IPv6: 未启用");
     }
+    lines.push(`Google 定位: ${snapshot.google_region.label}`);
     if (snapshot.ip_purity) {
       lines.push(
         `IP 纯净度: ${snapshot.ip_purity.purity_score}/100 (${snapshot.ip_purity.level_label}) · ${snapshot.ip_purity.ip_type}`
@@ -641,6 +642,23 @@ export default function App() {
                   <span>{proxyV6.latency_ms} ms</span>
                 </div>
               </button>
+            )}
+
+            {snapshot && (
+              <div className={`google-region-row google-${snapshot.google_region.status}`}>
+                <div className="google-region-head">
+                  <span className="google-region-label">
+                    <span aria-hidden="true">{snapshot.google_region.google_flag}</span>
+                    <span>{snapshot.google_region.label}</span>
+                  </span>
+                  {snapshot.google_region.latency_ms !== null && (
+                    <span className="google-region-latency">
+                      {snapshot.google_region.latency_ms} ms
+                    </span>
+                  )}
+                </div>
+                <div className="google-region-detail">{snapshot.google_region.detail}</div>
+              </div>
             )}
           </div>
 
