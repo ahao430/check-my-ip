@@ -147,6 +147,76 @@ export interface IpSnapshot {
   dns: DnsInfo;
 }
 
+export interface IpProgressPayload {
+  request_id: number;
+  stage: "local" | "ips" | "complete" | string;
+  snapshot: IpSnapshot;
+}
+
+export interface UnlockServiceResult {
+  name: string;
+  status: "unlocked" | "originals_only" | "blocked" | "unknown" | string;
+  label: string;
+  region: string | null;
+  latency_ms: number | null;
+  detail: string;
+}
+
+export interface StabilityResult {
+  sent: number;
+  received: number;
+  loss_percent: number;
+  min_ms: number | null;
+  avg_ms: number | null;
+  max_ms: number | null;
+  jitter_ms: number | null;
+  samples: Array<number | null>;
+  grade: "stable" | "fair" | "unstable" | string;
+  grade_label: string;
+}
+
+export interface DomainProbeResult {
+  ok: boolean;
+  status_code: number | null;
+  latency_ms: number | null;
+  error: string | null;
+}
+
+export interface DomainRouteResult {
+  host: string;
+  resolved_ips: string[];
+  is_fake_ip: boolean;
+  direct: DomainProbeResult;
+  proxy: DomainProbeResult;
+  route_hint: string;
+}
+
+export interface WebRtcLeakResult {
+  status: "safe" | "leaked" | "disabled" | "unknown";
+  label: string;
+  detail: string;
+  public_ips: string[];
+  local_candidates: string[];
+}
+
+export interface NodeHistoryItem {
+  id: string;
+  ip: string;
+  flag: string;
+  location: string;
+  country_code: string | null;
+  purity_score: number | null;
+  google_status: string;
+  avg_latency_ms: number | null;
+  checked_at_ms: number;
+}
+
+export interface AppSettings {
+  showTrayTitle: boolean;
+  notifyOnChange: boolean;
+  hotkey: "CommandOrControl+Shift+I" | "Alt+Shift+I" | "none";
+}
+
 export type UpdateState =
   | { phase: "idle" }
   | { phase: "checking" }

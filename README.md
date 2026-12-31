@@ -26,6 +26,13 @@
 - **局域网与活跃网卡列表**：展示主局域网 IPv4 / IPv6 及网卡名称，支持展开查看全部活跃网卡（IPv4 / IPv6 / TUN 标记）。
 - **一键复制**：点击任意 IP 或顶部复制按钮即可复制对应内容或完整检测摘要。
 - **内置原位自动更新**：集成 `tauri-plugin-updater` 与固定 Ed25519 签名，无需卸载重装，面板内直接展示更新进度并重启生效。
+- **分阶段渐进渲染 & 开发者工具箱（v0.3.0）**：
+  - 局域网 / 代理状态 / 工具列表毫秒级先出，公网与出口 IP 随后就绪，纯净度、质量、Google 送中、DNS 与 IPv6 异步补全。
+  - **开机自启 / 全局快捷键**（默认 `⌘⇧I` / `Ctrl+Shift+I`）、**macOS 菜单栏实时出口状态**、**节点切换 / 代理掉线系统通知**。
+  - **AI / 流媒体解锁检测**：按需检测 `ChatGPT`、`Claude`、`Gemini`、`Netflix`、`Disney+`、`YouTube Premium`、`TikTok`。
+  - **节点稳定性测速**：连续 5 次探测并绘制延迟柱图，统计最小 / 平均 / 最大延迟、抖动（Jitter）与丢包率。
+  - **域名分流诊断 & WebRTC 泄漏检测**：排查任意域名是否命中 `Fake-IP`、直连 vs 代理可达性与延迟，检测浏览器 WebRTC 是否暴露真实直连 IP。
+  - **节点历史对比、局域网调试二维码 & 一键复制终端代理环境变量**。
 
 ## 下载与安装
 
@@ -92,7 +99,7 @@ pnpm release patch   # 自动升级版本 + commit + tag + push 触发多端构�
 
 - Node.js 22+ & pnpm 9+
 - Rust stable
-- Linux 额外依赖：`libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf`
+- Linux 额外依赖：`libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf`
 
 ### 常用命令
 

@@ -98,3 +98,26 @@ pub fn setup_tray<R: Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
 
     Ok(())
 }
+
+#[tauri::command]
+pub fn set_tray_status(
+    app: AppHandle,
+    title: Option<String>,
+    tooltip: Option<String>,
+) -> Result<(), String> {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return Ok(());
+    };
+    if let Some(tip) = tooltip {
+        let _ = tray.set_tooltip(Some(tip));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = tray.set_title(title.as_deref());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = title;
+    }
+    Ok(())
+}

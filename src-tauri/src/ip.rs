@@ -119,6 +119,259 @@ fn build_manual_proxy_info(url: String) -> SystemProxyInfo {
     }
 }
 
+use tauri::Emitter;
+
+pub(crate) fn resolve_effective_proxy(custom_proxy: Option<&str>) -> SystemProxyInfo {
+    match custom_proxy.and_then(normalize_custom_proxy_input) {
+        Some(url) => build_manual_proxy_info(url),
+        None => detect_system_proxy(),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IpProgressPayload {
+    pub request_id: u64,
+    /// One of: "local" | "ips" | "complete"
+    pub stage: String,
+    pub snapshot: IpSnapshot,
+}
+
+#[tauri::command]
+pub async fn refresh_ip_stream(
+    app: tauri::AppHandle,
+    custom_proxy: Option<String>,
+    request_id: u64,
+) -> Result<(), String> {
+    let checked_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+
+    let (local_ipv4, local_ipv6, primary_interface, interfaces, tun_interfaces) =
+        collect_local_network();
+    let system_proxy = resolve_effective_proxy(custom_proxy.as_deref());
+    let detected_tools = detect_proxy_tools(&system_proxy);
+    let local_dns = collect_local_dns();
+
+    let initial_detection = if system_proxy.enabled {
+        let endpoint = system_proxy
+            .effective_url
+            .clone()
+            .or_else(|| system_proxy.pac_url.clone())
+            .unwrap_or_else(|| "未知地址".to_string());
+        let src = system_proxy.source.as_deref().unwrap_or("系统代理");
+        let is_manual = src == "手动指定代理";
+        ProxyDetectionResult {
+            status: "system_proxy".to_string(),
+            label: if is_manual {
+                "手动代理已启用".to_string()
+            } else {
+                "系统代理已开启".to_string()
+            },
+            detail: format!("{} · {}", src, endpoint),
+            system_proxy: system_proxy.clone(),
+            tun_interfaces: tun_interfaces.clone(),
+            exit_differs_from_direct: false,
+        }
+    } else if !tun_interfaces.is_empty() {
+        ProxyDetectionResult {
+            status: "tun_or_vpn".to_string(),
+            label: "检测到虚拟网卡 / VPN".to_string(),
+            detail: format!("活跃虚拟网卡: {}", tun_interfaces.join(", ")),
+            system_proxy: system_proxy.clone(),
+            tun_interfaces: tun_interfaces.clone(),
+            exit_differs_from_direct: false,
+        }
+    } else {
+        ProxyDetectionResult {
+            status: "direct".to_string(),
+            label: "正在检测代理状态…".to_string(),
+            detail: "正在并发探测国内外出口、纯净度、节点质量与 DNS".to_string(),
+            system_proxy: system_proxy.clone(),
+            tun_interfaces: tun_interfaces.clone(),
+            exit_differs_from_direct: false,
+        }
+    };
+
+    let mut snapshot = IpSnapshot {
+        checked_at_ms,
+        local_ipv4,
+        local_ipv6,
+        primary_interface,
+        interfaces,
+        direct_ip: None,
+        proxy_ip: None,
+        direct_error: None,
+        proxy_error: None,
+        proxy_detection: initial_detection,
+        detected_tools,
+        public_ipv6: PublicIpv6Info {
+            supported: false,
+            direct: None,
+            proxy: None,
+            note: "正在检测 IPv6…".to_string(),
+        },
+        google_region: GoogleRegionInfo {
+            status: "unknown".to_string(),
+            label: "正在检测 Google 定位…".to_string(),
+            detail: "".to_string(),
+            google_country: None,
+            google_flag: "🌐".to_string(),
+            youtube_gl: None,
+            google_home_country: None,
+            youtube_premium_blocked: false,
+            latency_ms: None,
+        },
+        ip_purity: None,
+        node_quality: None,
+        dns: DnsInfo {
+            local_servers: local_dns,
+            exit_dns: None,
+            exit_error: None,
+            leak_status: "unknown".to_string(),
+            leak_label: "检测中…".to_string(),
+            leak_detail: "正在探测 DNS 出口与泄漏状态".to_string(),
+        },
+    };
+
+    // Stage 1: emit local LAN + proxy config + detected tools + local DNS immediately.
+    let _ = app.emit(
+        "ip-snapshot-update",
+        IpProgressPayload {
+            request_id,
+            stage: "local".to_string(),
+            snapshot: snapshot.clone(),
+        },
+    );
+
+    let direct_client = build_direct_client()?;
+    let global_client = build_proxy_client(system_proxy.effective_url.as_deref())?;
+
+    // Kick off secondary diagnostics concurrently right away.
+    let v6_direct = direct_client.clone();
+    let v6_global = global_client.clone();
+    let v6_handle = tokio::spawn(async move { fetch_public_ipv6(&v6_direct, &v6_global).await });
+
+    let q_global = global_client.clone();
+    let q_handle = tokio::spawn(async move { measure_node_quality(&q_global).await });
+
+    let dns_global = global_client.clone();
+    let dns_handle = tokio::spawn(async move { fetch_dns_exit(&dns_global).await });
+
+    let g_global = global_client.clone();
+    let g_handle = tokio::spawn(async move { fetch_google_region_raw(&g_global).await });
+
+    // Wait for primary IPv4 direct + proxy first.
+    let (direct_res, proxy_res) = tokio::join!(
+        fetch_direct_ip_with_client(&direct_client),
+        fetch_proxy_ip_with_client(&global_client),
+    );
+
+    let (direct_ip, direct_error) = match direct_res {
+        Ok(info) => (Some(info), None),
+        Err(err) => (None, Some(err)),
+    };
+    let (proxy_ip, proxy_error) = match proxy_res {
+        Ok(info) => (Some(info), None),
+        Err(err) => (None, Some(err)),
+    };
+
+    let proxy_detection = classify_proxy(
+        &system_proxy,
+        &tun_interfaces,
+        direct_ip.as_ref(),
+        proxy_ip.as_ref(),
+        proxy_error.as_deref(),
+    );
+
+    snapshot.direct_ip = direct_ip;
+    snapshot.direct_error = direct_error;
+    snapshot.proxy_ip = proxy_ip;
+    snapshot.proxy_error = proxy_error;
+    snapshot.proxy_detection = proxy_detection;
+
+    // Stage 2: emit primary public & proxy IPs as soon as available.
+    let _ = app.emit(
+        "ip-snapshot-update",
+        IpProgressPayload {
+            request_id,
+            stage: "ips".to_string(),
+            snapshot: snapshot.clone(),
+        },
+    );
+
+    // Stage 3: fetch purity for resolved exit IP alongside awaiting secondary tasks.
+    let target_ip_for_purity = if system_proxy.enabled {
+        snapshot.proxy_ip.as_ref().map(|g| g.ip.clone())
+    } else {
+        snapshot
+            .proxy_ip
+            .as_ref()
+            .or(snapshot.direct_ip.as_ref())
+            .map(|g| g.ip.clone())
+    };
+    let purity_fut = async {
+        match target_ip_for_purity.as_deref() {
+            Some(ip) => fetch_ip_purity(&global_client, ip).await,
+            None => None,
+        }
+    };
+
+    let (ip_purity, v6_join, q_join, dns_join, g_join) =
+        tokio::join!(purity_fut, v6_handle, q_handle, dns_handle, g_handle);
+
+    if let Ok(public_ipv6) = v6_join {
+        snapshot.public_ipv6 = public_ipv6;
+    }
+    if let Ok(node_quality) = q_join {
+        snapshot.node_quality = Some(node_quality);
+    }
+    if let Ok((yt_gl, g_home_cc, yt_blocked, g_latency)) = g_join {
+        snapshot.google_region = classify_google_region(
+            snapshot
+                .proxy_ip
+                .as_ref()
+                .and_then(|g| g.country_code.as_deref()),
+            yt_gl,
+            g_home_cc,
+            yt_blocked,
+            g_latency,
+        );
+    }
+    snapshot.ip_purity = ip_purity;
+
+    if let Ok(dns_exit_res) = dns_join {
+        let (exit_dns, exit_error) = match dns_exit_res {
+            Ok(info) => (Some(info), None),
+            Err(err) => (None, Some(err)),
+        };
+        let (leak_status, leak_label, leak_detail) = classify_dns_leak(
+            &snapshot.proxy_detection.status,
+            snapshot
+                .proxy_ip
+                .as_ref()
+                .and_then(|g| g.country_code.as_deref()),
+            exit_dns.as_ref(),
+        );
+        snapshot.dns.exit_dns = exit_dns;
+        snapshot.dns.exit_error = exit_error;
+        snapshot.dns.leak_status = leak_status;
+        snapshot.dns.leak_label = leak_label;
+        snapshot.dns.leak_detail = leak_detail;
+    }
+
+    let _ = app.emit(
+        "ip-snapshot-update",
+        IpProgressPayload {
+            request_id,
+            stage: "complete".to_string(),
+            snapshot,
+        },
+    );
+
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn get_ip_info(custom_proxy: Option<String>) -> Result<IpSnapshot, String> {
     let checked_at_ms = SystemTime::now()
@@ -128,10 +381,7 @@ pub async fn get_ip_info(custom_proxy: Option<String>) -> Result<IpSnapshot, Str
 
     let (local_ipv4, local_ipv6, primary_interface, interfaces, tun_interfaces) =
         collect_local_network();
-    let system_proxy = match custom_proxy.as_deref().and_then(normalize_custom_proxy_input) {
-        Some(url) => build_manual_proxy_info(url),
-        None => detect_system_proxy(),
-    };
+    let system_proxy = resolve_effective_proxy(custom_proxy.as_deref());
     let detected_tools = detect_proxy_tools(&system_proxy);
     let local_dns = collect_local_dns();
 
@@ -942,7 +1192,7 @@ pub fn parse_cloudflare_trace(text: &str, latency_ms: u64) -> Result<GeoIpInfo, 
     })
 }
 
-fn build_direct_client() -> Result<Client, String> {
+pub(crate) fn build_direct_client() -> Result<Client, String> {
     Client::builder()
         .no_proxy()
         .redirect(Policy::limited(5))
@@ -952,7 +1202,7 @@ fn build_direct_client() -> Result<Client, String> {
         .map_err(|e| format!("创建直连客户端失败: {}", e))
 }
 
-fn build_proxy_client(proxy_url: Option<&str>) -> Result<Client, String> {
+pub(crate) fn build_proxy_client(proxy_url: Option<&str>) -> Result<Client, String> {
     let mut builder = Client::builder()
         .redirect(Policy::limited(5))
         .user_agent(BROWSER_USER_AGENT)
