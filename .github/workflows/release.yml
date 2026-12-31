@@ -199,5 +199,21 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag_name }}
+          REPO: ${{ github.repository }}
         run: |
-          gh release edit "$TAG" --draft=false --repo "${{ github.repository }}"
+          set -euo pipefail
+          RELEASE_ID="$(gh api "repos/${REPO}/releases?per_page=30" --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1)"
+          if [[ -z "$RELEASE_ID" ]]; then
+            echo "Release for tag ${TAG} not found."
+            exit 1
+          fi
+          for attempt in 1 2 3 4 5; do
+            if gh api -X PATCH "repos/${REPO}/releases/${RELEASE_ID}" -F draft=false --jq '{id, tag_name, draft, html_url}'; then
+              echo "Successfully published ${TAG} (release ${RELEASE_ID})."
+              exit 0
+            fi
+            echo "Publish attempt ${attempt}/5 failed; retrying in 5s..."
+            sleep 5
+          done
+          echo "Failed to publish ${TAG} after 5 attempts."
+          exit 1
