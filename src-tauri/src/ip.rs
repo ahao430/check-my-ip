@@ -1,8 +1,8 @@
 use crate::diagnostics::{
-    classify_dns_leak, classify_google_region, collect_local_dns, detect_proxy_tools,
-    fetch_dns_exit, fetch_google_region_raw, fetch_ip_purity, fetch_public_ipv6,
-    measure_node_quality, DetectedProxyTool, DnsInfo, GoogleRegionInfo, IpPurityInfo,
-    NodeQualityInfo, PublicIpv6Info,
+    classify_dns_leak, classify_google_region, collect_local_dev_ports, collect_local_dns,
+    detect_proxy_tools, fetch_dns_exit, fetch_google_region_raw, fetch_ip_purity,
+    fetch_public_ipv6, measure_node_quality, DetectedProxyTool, DevPortInfo, DnsInfo,
+    GoogleRegionInfo, IpPurityInfo, NodeQualityInfo, PublicIpv6Info,
 };
 use reqwest::{redirect::Policy, Client, Proxy};
 use serde::{Deserialize, Serialize};
@@ -69,6 +69,7 @@ pub struct IpSnapshot {
     pub local_ipv6: Option<String>,
     pub primary_interface: Option<String>,
     pub interfaces: Vec<NetworkInterfaceInfo>,
+    pub dev_ports: Vec<DevPortInfo>,
     pub direct_ip: Option<GeoIpInfo>,
     pub proxy_ip: Option<GeoIpInfo>,
     pub direct_error: Option<String>,
@@ -82,8 +83,7 @@ pub struct IpSnapshot {
     pub dns: DnsInfo,
 }
 
-#[tauri::command]
-pub async fn get_ip_info() -> Result<IpSnapshot, String> {
+pub async fn collect_ip_snapshot() -> Result<IpSnapshot, String> {
     let checked_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -93,6 +93,7 @@ pub async fn get_ip_info() -> Result<IpSnapshot, String> {
         collect_local_network();
     let system_proxy = detect_system_proxy();
     let detected_tools = detect_proxy_tools(&system_proxy);
+    let dev_ports = collect_local_dev_ports(local_ipv4.as_deref(), &system_proxy, &detected_tools);
     let local_dns = collect_local_dns();
 
     let direct_client = build_direct_client()?;
@@ -172,6 +173,7 @@ pub async fn get_ip_info() -> Result<IpSnapshot, String> {
         local_ipv6,
         primary_interface,
         interfaces,
+        dev_ports,
         direct_ip,
         proxy_ip,
         direct_error,
@@ -184,6 +186,13 @@ pub async fn get_ip_info() -> Result<IpSnapshot, String> {
         node_quality: Some(node_quality),
         dns,
     })
+}
+
+#[tauri::command]
+pub async fn get_ip_info(app: tauri::AppHandle) -> Result<IpSnapshot, String> {
+    let snap = collect_ip_snapshot().await?;
+    crate::sentinel::on_manual_snapshot(&app, &snap);
+    Ok(snap)
 }
 
 fn is_tun_name(name: &str) -> bool {
@@ -215,7 +224,7 @@ fn is_usable_ipv6(ip: Ipv6Addr) -> bool {
     (seg0 & 0xffc0) != 0xfe80
 }
 
-fn collect_local_network() -> (
+pub(crate) fn collect_local_network() -> (
     Option<String>,
     Option<String>,
     Option<String>,
@@ -592,7 +601,7 @@ fn detect_os_proxy() -> SystemProxyInfo {
     SystemProxyInfo::default()
 }
 
-fn detect_system_proxy() -> SystemProxyInfo {
+pub(crate) fn detect_system_proxy() -> SystemProxyInfo {
     let os_proxy = detect_os_proxy();
     if os_proxy.enabled {
         return os_proxy;
@@ -800,7 +809,7 @@ pub fn parse_ipinfo_json(val: &Value, latency_ms: u64) -> Result<GeoIpInfo, Stri
     })
 }
 
-fn build_direct_client() -> Result<Client, String> {
+pub(crate) fn build_direct_client() -> Result<Client, String> {
     Client::builder()
         .no_proxy()
         .redirect(Policy::limited(5))
@@ -810,7 +819,7 @@ fn build_direct_client() -> Result<Client, String> {
         .map_err(|e| format!("创建直连客户端失败: {}", e))
 }
 
-fn build_proxy_client(proxy_url: Option<&str>) -> Result<Client, String> {
+pub(crate) fn build_proxy_client(proxy_url: Option<&str>) -> Result<Client, String> {
     let mut builder = Client::builder()
         .redirect(Policy::limited(5))
         .user_agent(BROWSER_USER_AGENT)

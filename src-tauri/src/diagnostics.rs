@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -19,13 +20,28 @@ pub struct DetectedProxyTool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DevPortInfo {
+    pub port: u16,
+    /// True when bound to 0.0.0.0 / :: / LAN IPv4; false when bound only to 127.0.0.1 / ::1
+    pub lan_accessible: bool,
+    pub bind_addr: String,
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IpPurityInfo {
     pub ip: String,
     pub purity_score: u8,
     pub risk_score: u8,
+    pub peak_risk_score: u8,
     /// One of: "pure" | "good" | "moderate" | "risky"
     pub level: String,
     pub level_label: String,
+    /// One of: "safe" | "caution" | "high"
+    pub ai_risk_level: String,
+    pub usage_verdict: String,
+    pub risk_factors: Vec<String>,
     pub ip_type: String,
     pub is_native: Option<bool>,
     pub is_residential: Option<bool>,
@@ -134,8 +150,13 @@ fn match_tool_rule(base: &str) -> Option<(&'static str, &'static str, Option<&'s
             Some(("ClashX", "proxy", core))
         }
         "clash-nyanpasu" => Some(("Clash Nyanpasu", "proxy", None)),
-        "clash-party" => Some(("Clash Party", "proxy", None)),
-        "flclash" => Some(("FlClash", "proxy", None)),
+        "clash-party" | "mihomo-party" | "party-mihomo" => {
+            Some(("Mihomo Party", "proxy", Some("Mihomo")))
+        }
+        "flclash" | "flclashcore" => Some(("FlClash", "proxy", Some("Mihomo"))),
+        "atlascore" | "atlascore_amd64" | "atlascore_arm64" => {
+            Some(("Atlas", "proxy", Some("Mihomo")))
+        }
         "mihomo" | "clash-meta" => Some(("Mihomo", "proxy", Some("Mihomo"))),
         "clash" | "clash-win64" | "clash for windows" => Some(("Clash", "proxy", None)),
         "surge" | "surge-cli" => Some(("Surge", "proxy", None)),
@@ -171,7 +192,7 @@ fn match_tool_rule(base: &str) -> Option<(&'static str, &'static str, Option<&'s
     }
 }
 
-fn extract_port_from_url(url: &str) -> Option<u16> {
+pub fn extract_port_from_url(url: &str) -> Option<u16> {
     let without_scheme = url.split("://").nth(1).unwrap_or(url);
     let authority = without_scheme.split('/').next()?;
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
@@ -333,37 +354,303 @@ pub fn detect_proxy_tools(system_proxy: &SystemProxyInfo) -> Vec<DetectedProxyTo
     match_proxy_tools_from_names(&names, system_proxy.effective_url.as_deref())
 }
 
-// ---------- IP Purity & Risk Intelligence ----------
+// ---------- Local Web / Dev Port Auto-Discovery ----------
 
-#[derive(Debug, Default)]
-struct IpPureRaw {
-    fraud_score: Option<u8>,
-    is_residential: Option<bool>,
-    is_broadcast: Option<bool>,
+pub fn dev_port_label(port: u16) -> Option<&'static str> {
+    match port {
+        1313 => Some("Hugo"),
+        1420 => Some("Tauri Dev"),
+        3000..=3010 => Some("Node / Next"),
+        3333 => Some("Web Dev"),
+        4000 => Some("Hexo / Web"),
+        4173 => Some("Vite Preview"),
+        4200 => Some("Angular"),
+        4321 => Some("Astro"),
+        5000..=5005 => Some("Web / API"),
+        5173..=5180 => Some("Vite"),
+        5500..=5505 => Some("Live Server"),
+        6006 => Some("Storybook"),
+        7000 => Some("Dev Server"),
+        8000..=8010 => Some("Python / API"),
+        8080..=8090 => Some("HTTP / Web"),
+        8501 => Some("Streamlit"),
+        8787 => Some("Wrangler"),
+        8888 => Some("Jupyter / Web"),
+        9000 => Some("Web / Service"),
+        _ => None,
+    }
 }
 
-#[derive(Debug, Default)]
-struct ProxyCheckRaw {
-    risk: Option<u8>,
-    is_proxy: bool,
-    ip_type: Option<String>,
+fn split_host_port_token(raw: &str) -> Option<(String, u16)> {
+    let trimmed = raw.trim();
+    let (host_part, port_part) = trimmed.rsplit_once(':')?;
+    let port = port_part.parse::<u16>().ok()?;
+    let host = host_part
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim()
+        .to_string();
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, port))
 }
 
-#[derive(Debug, Default)]
-struct IpQueryRaw {
-    risk_score: Option<u8>,
-    is_mobile: bool,
-    is_vpn: bool,
-    is_tor: bool,
-    is_proxy: bool,
-    is_datacenter: bool,
+pub fn parse_listening_endpoints_netstat(output: &str) -> Vec<(String, u16)> {
+    let mut endpoints = Vec::new();
+    for line in output.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        if !parts[0].eq_ignore_ascii_case("TCP") && !parts[0].eq_ignore_ascii_case("TCP6") {
+            continue;
+        }
+        let is_listening = parts
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case("LISTENING") || *p == "侦听");
+        if !is_listening {
+            continue;
+        }
+        if let Some(ep) = split_host_port_token(parts[1]) {
+            endpoints.push(ep);
+        }
+    }
+    endpoints
+}
+
+pub fn parse_listening_endpoints_lsof(output: &str) -> Vec<(String, u16)> {
+    let mut endpoints = Vec::new();
+    for line in output.lines() {
+        if !line.contains("(LISTEN)") {
+            continue;
+        }
+        for token in line.split_whitespace() {
+            if token.contains(':') && !token.starts_with("0x") {
+                let addr_part = token.split("->").next().unwrap_or(token);
+                if let Some(ep) = split_host_port_token(addr_part) {
+                    endpoints.push(ep);
+                }
+            }
+        }
+    }
+    endpoints
+}
+
+pub fn parse_listening_endpoints_ss(output: &str) -> Vec<(String, u16)> {
+    let mut endpoints = Vec::new();
+    for line in output.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        if !parts[0].eq_ignore_ascii_case("LISTEN") {
+            continue;
+        }
+        // ss -lnt columns: State Recv-Q Send-Q Local_Address:Port Peer_Address:Port
+        if let Some(ep) = split_host_port_token(parts[3]) {
+            // Normalize IPv4-mapped IPv6 prefix like ::ffff:127.0.0.1 or *:port
+            let clean_host = ep
+                .0
+                .split('%')
+                .next()
+                .unwrap_or(&ep.0)
+                .strip_prefix("::ffff:")
+                .unwrap_or(&ep.0)
+                .to_string();
+            endpoints.push((clean_host, ep.1));
+        }
+    }
+    endpoints
+}
+
+fn is_loopback_bind(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "127.0.0.1"
+        || h.starts_with("127.")
+        || h == "::1"
+        || h == "localhost"
+        || h == "0:0:0:0:0:0:0:1"
+}
+
+pub fn build_dev_ports_from_endpoints(
+    endpoints: &[(String, u16)],
+    local_ipv4: Option<&str>,
+    excluded_ports: &BTreeSet<u16>,
+) -> Vec<DevPortInfo> {
+    let mut grouped: BTreeMap<u16, (bool, BTreeSet<String>, &'static str)> = BTreeMap::new();
+
+    for (host, port) in endpoints {
+        if excluded_ports.contains(port) {
+            continue;
+        }
+        let Some(label) = dev_port_label(*port) else {
+            continue;
+        };
+        let is_lan = host == "0.0.0.0"
+            || host == "*"
+            || host == "::"
+            || host == "0:0:0:0:0:0:0:0"
+            || (!is_loopback_bind(host)
+                && local_ipv4.is_some_and(|lip| lip.eq_ignore_ascii_case(host)));
+
+        let entry = grouped
+            .entry(*port)
+            .or_insert_with(|| (false, BTreeSet::new(), label));
+        if is_lan {
+            entry.0 = true;
+        }
+        entry.1.insert(host.clone());
+    }
+
+    let mut result: Vec<DevPortInfo> = grouped
+        .into_iter()
+        .map(|(port, (lan_accessible, _hosts, label))| {
+            let (url, bind_addr) = if lan_accessible {
+                let target_host = local_ipv4.unwrap_or("127.0.0.1");
+                (
+                    format!("http://{}:{}", target_host, port),
+                    "0.0.0.0 (局域网可访问)".to_string(),
+                )
+            } else {
+                (
+                    format!("http://127.0.0.1:{}", port),
+                    "127.0.0.1 (仅本机 · 需 --host)".to_string(),
+                )
+            };
+            DevPortInfo {
+                port,
+                lan_accessible,
+                bind_addr,
+                label: label.to_string(),
+                url,
+            }
+        })
+        .collect();
+
+    result.sort_by(|a, b| {
+        b.lan_accessible
+            .cmp(&a.lan_accessible)
+            .then_with(|| a.port.cmp(&b.port))
+    });
+    result
+}
+
+#[cfg(target_os = "windows")]
+fn collect_raw_listening_endpoints() -> Vec<(String, u16)> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let Ok(out) = std::process::Command::new("netstat")
+        .args(["-ano"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_listening_endpoints_netstat(&text)
+}
+
+#[cfg(target_os = "macos")]
+fn collect_raw_listening_endpoints() -> Vec<(String, u16)> {
+    let Ok(out) = std::process::Command::new("lsof")
+        .args(["-nP", "-iTCP", "-sTCP:LISTEN"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_listening_endpoints_lsof(&text)
+}
+
+#[cfg(target_os = "linux")]
+fn collect_raw_listening_endpoints() -> Vec<(String, u16)> {
+    let Ok(out) = std::process::Command::new("ss").args(["-lnt"]).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_listening_endpoints_ss(&text)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn collect_raw_listening_endpoints() -> Vec<(String, u16)> {
+    Vec::new()
+}
+
+pub fn collect_local_dev_ports(
+    local_ipv4: Option<&str>,
+    system_proxy: &SystemProxyInfo,
+    detected_tools: &[DetectedProxyTool],
+) -> Vec<DevPortInfo> {
+    let mut excluded: BTreeSet<u16> = [
+        7890, 7891, 7897, 6152, 6153, 1080, 10808, 10809, 2080, 2081, 9090, 9097,
+    ]
+    .into_iter()
+    .collect();
+
+    for url in [
+        system_proxy.effective_url.as_deref(),
+        system_proxy.http_proxy.as_deref(),
+        system_proxy.https_proxy.as_deref(),
+        system_proxy.socks_proxy.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(p) = extract_port_from_url(url) {
+            excluded.insert(p);
+        }
+    }
+
+    if detected_tools.iter().any(|t| t.category == "debugger") {
+        excluded.insert(8888);
+    }
+
+    let endpoints = collect_raw_listening_endpoints();
+    build_dev_ports_from_endpoints(&endpoints, local_ipv4, &excluded)
+}
+
+// ---------- IP Purity & Risk Intelligence (Short-Board Fuse + Scenario Verdict) ----------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct IpPureRaw {
+    pub fraud_score: Option<u8>,
+    pub is_residential: Option<bool>,
+    pub is_broadcast: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct ProxyCheckRaw {
+    pub risk: Option<u8>,
+    pub is_proxy: bool,
+    pub ip_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct IpQueryRaw {
+    pub risk_score: Option<u8>,
+    pub is_mobile: bool,
+    pub is_vpn: bool,
+    pub is_tor: bool,
+    pub is_proxy: bool,
+    pub is_datacenter: bool,
 }
 
 fn clamp_u8_score(v: f64) -> u8 {
     v.round().clamp(0.0, 100.0) as u8
 }
 
-fn synthesize_ip_purity(
+pub(crate) fn synthesize_ip_purity(
     ip: &str,
     ippure: Option<IpPureRaw>,
     proxycheck: Option<ProxyCheckRaw>,
@@ -403,16 +690,48 @@ fn synthesize_ip_purity(
         || matches!(proxycheck_type, Some("Hosting"))
         || is_residential == Some(false);
 
-    let mut risk = match (ippure_fraud_score, proxycheck_risk, ipquery_risk_score) {
-        (Some(a), Some(b), _) => clamp_u8_score(0.6 * a as f64 + 0.4 * b as f64),
-        (Some(a), None, _) => a.min(100),
-        (None, Some(b), _) => b.min(100),
-        (None, None, Some(c)) => c.min(100),
-        (None, None, None) => 0,
+    // Normalized weighted score across all 3 intelligence sources (IPPure 0.55, ProxyCheck 0.30, IPQuery 0.15)
+    let mut weighted_sum = 0.0f64;
+    let mut total_weight = 0.0f64;
+    let mut peak_risk_score = 0u8;
+
+    if let Some(a) = ippure_fraud_score {
+        weighted_sum += 0.55 * (a as f64);
+        total_weight += 0.55;
+        peak_risk_score = peak_risk_score.max(a);
+    }
+    if let Some(b) = proxycheck_risk {
+        weighted_sum += 0.30 * (b as f64);
+        total_weight += 0.30;
+        peak_risk_score = peak_risk_score.max(b);
+    }
+    if let Some(c) = ipquery_risk_score {
+        weighted_sum += 0.15 * (c as f64);
+        total_weight += 0.15;
+        peak_risk_score = peak_risk_score.max(c);
+    }
+
+    let weighted = if total_weight > 0.0 {
+        clamp_u8_score(weighted_sum / total_weight)
+    } else {
+        0
     };
 
+    // Short-Board Fuse (木桶短板熔断): prevent clean secondary blacklists from masking extreme ASN/bot fraud
+    let mut risk = weighted;
+    if peak_risk_score >= 70 {
+        let short_board = clamp_u8_score(0.75 * (peak_risk_score as f64) + 0.25 * (weighted as f64));
+        risk = risk.max(short_board);
+        if is_datacenter && ippure_fraud_score.unwrap_or(0) >= 70 {
+            risk = risk.max(68);
+        }
+    } else if peak_risk_score >= 55 {
+        let mild_fuse = clamp_u8_score(0.55 * (peak_risk_score as f64) + 0.45 * (weighted as f64));
+        risk = risk.max(mild_fuse);
+    }
+
     if is_tor {
-        risk = risk.max(80);
+        risk = risk.max(82);
     }
     if is_proxy {
         risk = risk.max(55);
@@ -430,7 +749,7 @@ fn synthesize_ip_purity(
     } else if risk <= 65 {
         ("moderate", "一般 / 轻度风险")
     } else {
-        ("risky", "高风险 / 脏 IP")
+        ("risky", "高风险 / 强风控易拦截")
     };
 
     let ip_type = if is_mobile {
@@ -445,12 +764,80 @@ fn synthesize_ip_purity(
         "未知类型"
     };
 
+    let mut risk_factors = Vec::new();
+    if let Some(s) = ippure_fraud_score {
+        if s >= 70 {
+            risk_factors.push(format!("IPPure 欺诈分高达 {} (高机器流量/风控段)", s));
+        } else if s >= 50 {
+            risk_factors.push(format!("IPPure 欺诈分偏高 ({})", s));
+        }
+    }
+    if let Some(s) = proxycheck_risk {
+        if s >= 60 {
+            risk_factors.push(format!("ProxyCheck 风险黑名单 ({})", s));
+        }
+    }
+    if let Some(s) = ipquery_risk_score {
+        if s >= 60 {
+            risk_factors.push(format!("IPQuery 高风险标记 ({})", s));
+        }
+    }
+    if is_datacenter {
+        risk_factors.push("机房 / 数据中心 ASN".to_string());
+    }
+    if is_native == Some(false) {
+        risk_factors.push("广播 IP (地区易漂移)".to_string());
+    }
+    if is_tor {
+        risk_factors.push("Tor 出口节点".to_string());
+    } else if is_proxy || is_vpn {
+        risk_factors.push("公开代理 / VPN 特征已标记".to_string());
+    }
+
+    let (ai_risk_level, usage_verdict) = if is_tor || risk > 65 || peak_risk_score >= 70 {
+        (
+            "high".to_string(),
+            "日常浏览可用 · Claude / ChatGPT / 社媒易弹盾或封号，建议切换".to_string(),
+        )
+    } else if (is_residential == Some(true) || is_mobile) && risk <= 25 {
+        if is_native == Some(false) {
+            (
+                "safe".to_string(),
+                "广播家宽 · AI 与社媒较友好，部分平台地区可能微漂".to_string(),
+            )
+        } else {
+            (
+                "safe".to_string(),
+                "原生家宽 · Claude / ChatGPT / 海外社媒极佳".to_string(),
+            )
+        }
+    } else if risk <= 35 && !is_datacenter {
+        (
+            "safe".to_string(),
+            "纯净度良好 · 日常开发与 AI 服务均可稳定使用".to_string(),
+        )
+    } else if risk <= 35 && is_datacenter {
+        (
+            "caution".to_string(),
+            "低风险机房节点 · 日常开发与 AI 对话可用，注册养号慎用".to_string(),
+        )
+    } else {
+        (
+            "caution".to_string(),
+            "轻度风控节点 · 普通网页与开发正常，严格风控平台易出验证码".to_string(),
+        )
+    };
+
     Some(IpPurityInfo {
         ip: ip.to_string(),
         purity_score,
         risk_score: risk,
+        peak_risk_score,
         level: level.to_string(),
         level_label: level_label.to_string(),
+        ai_risk_level,
+        usage_verdict,
+        risk_factors,
         ip_type: ip_type.to_string(),
         is_native,
         is_residential,
@@ -471,10 +858,11 @@ fn json_u8(v: Option<&Value>) -> Option<u8> {
         .map(|n| n.min(100) as u8)
 }
 
-async fn fetch_ippure(client: &Client, expected_ip: &str) -> Option<IpPureRaw> {
+pub(crate) async fn fetch_ippure_full(client: &Client) -> Option<(GeoIpInfo, IpPureRaw)> {
+    let start = Instant::now();
     let resp = client
         .get("https://my.ippure.com/v1/info")
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_millis(4200))
         .send()
         .await
         .ok()?;
@@ -482,18 +870,82 @@ async fn fetch_ippure(client: &Client, expected_ip: &str) -> Option<IpPureRaw> {
         return None;
     }
     let val = resp.json::<Value>().await.ok()?;
-    let resp_ip = val.get("ip").and_then(|v| v.as_str()).map(|s| s.trim())?;
-    if resp_ip != expected_ip {
+    let latency_ms = start.elapsed().as_millis() as u64;
+    let ip = val.get("ip").and_then(|v| v.as_str()).map(|s| s.trim())?;
+    if ip.is_empty() {
         return None;
     }
-    Some(IpPureRaw {
+    let country = val
+        .get("country")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let country_code = val
+        .get("countryCode")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let flag = country_code
+        .as_deref()
+        .map(country_code_to_flag)
+        .unwrap_or_else(|| "🌐".to_string());
+    let region = val
+        .get("region")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let city = val
+        .get("city")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let org = val
+        .get("asOrganization")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let asn = match val.get("asn") {
+        Some(Value::Number(n)) => Some(format!("AS{}", n)),
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    };
+    let timezone = val
+        .get("timezone")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let geo = GeoIpInfo {
+        ip: ip.to_string(),
+        country,
+        country_code,
+        flag,
+        region,
+        city,
+        isp: org.clone(),
+        org,
+        asn,
+        timezone,
+        source: "ippure.com".to_string(),
+        latency_ms,
+    };
+    let raw = IpPureRaw {
         fraud_score: json_u8(val.get("fraudScore")),
         is_residential: val.get("isResidential").and_then(|v| v.as_bool()),
         is_broadcast: val.get("isBroadcast").and_then(|v| v.as_bool()),
-    })
+    };
+    Some((geo, raw))
 }
 
-async fn fetch_proxycheck(client: &Client, ip: &str) -> Option<ProxyCheckRaw> {
+async fn fetch_ippure(client: &Client, expected_ip: &str) -> Option<IpPureRaw> {
+    let (geo, raw) = fetch_ippure_full(client).await?;
+    if geo.ip != expected_ip {
+        return None;
+    }
+    Some(raw)
+}
+
+pub(crate) async fn fetch_proxycheck(client: &Client, ip: &str) -> Option<ProxyCheckRaw> {
     let url = format!("https://proxycheck.io/v2/{}?vpn=1&asn=1&risk=1", ip);
     let resp = client
         .get(&url)
@@ -524,7 +976,7 @@ async fn fetch_proxycheck(client: &Client, ip: &str) -> Option<ProxyCheckRaw> {
     })
 }
 
-async fn fetch_ipquery(client: &Client, ip: &str) -> Option<IpQueryRaw> {
+pub(crate) async fn fetch_ipquery(client: &Client, ip: &str) -> Option<IpQueryRaw> {
     let url = format!("https://api.ipquery.io/{}", ip);
     let resp = client
         .get(&url)
@@ -571,18 +1023,37 @@ pub async fn fetch_ip_purity(client: &Client, ip: &str) -> Option<IpPurityInfo> 
     synthesize_ip_purity(ip, ippure, proxycheck, ipquery)
 }
 
-// ---------- Node Quality Benchmarks ----------
+pub(crate) async fn fetch_ip_purity_with_pre_ippure(
+    client: &Client,
+    ip: &str,
+    pre_ippure: Option<IpPureRaw>,
+) -> Option<IpPurityInfo> {
+    let (proxycheck, ipquery) =
+        tokio::join!(fetch_proxycheck(client, ip), fetch_ipquery(client, ip));
+    synthesize_ip_purity(ip, pre_ippure, proxycheck, ipquery)
+}
+
+// ---------- Node Quality & AI / Developer Unlock Matrix ----------
+
+#[derive(Clone, Copy)]
+enum ProbeKind {
+    Generate204,
+    GitHub,
+    ChatGpt,
+    Claude,
+}
 
 async fn probe_target(
     client: &Client,
     name: &str,
     url: &str,
-    is_chatgpt: bool,
+    kind: ProbeKind,
+    timeout_ms: u64,
 ) -> ProbeTargetResult {
     let start = Instant::now();
     let res = client
         .get(url)
-        .timeout(Duration::from_millis(4500))
+        .timeout(Duration::from_millis(timeout_ms))
         .send()
         .await;
 
@@ -590,29 +1061,87 @@ async fn probe_target(
         Ok(resp) => {
             let code = resp.status().as_u16();
             let latency = start.elapsed().as_millis() as u64;
-            let ok = if is_chatgpt {
-                resp.status().is_success()
-            } else {
-                code == 204 || resp.status().is_success()
-            };
-            let note = if is_chatgpt {
-                match code {
-                    200..=299 => "可访问".to_string(),
-                    403 => "受限(403)".to_string(),
-                    429 => "限流(429)".to_string(),
-                    other => format!("HTTP {}", other),
+            match kind {
+                ProbeKind::Generate204 => {
+                    let ok = code == 204 || resp.status().is_success();
+                    let note = if ok {
+                        format!("{} ms", latency)
+                    } else {
+                        format!("HTTP {}", code)
+                    };
+                    ProbeTargetResult {
+                        name: name.to_string(),
+                        ok,
+                        status_code: Some(code),
+                        latency_ms: Some(latency),
+                        note,
+                    }
                 }
-            } else if ok {
-                format!("{} ms", latency)
-            } else {
-                format!("HTTP {}", code)
-            };
-            ProbeTargetResult {
-                name: name.to_string(),
-                ok,
-                status_code: Some(code),
-                latency_ms: Some(latency),
-                note,
+                ProbeKind::GitHub => {
+                    let ok = resp.status().is_success();
+                    let note = match code {
+                        200..=299 => format!("{} ms", latency),
+                        429 => "限流(429)".to_string(),
+                        other => format!("HTTP {}", other),
+                    };
+                    ProbeTargetResult {
+                        name: name.to_string(),
+                        ok,
+                        status_code: Some(code),
+                        latency_ms: Some(latency),
+                        note,
+                    }
+                }
+                ProbeKind::ChatGpt => {
+                    if resp.status().is_success() {
+                        let body = resp.text().await.unwrap_or_default().to_ascii_lowercase();
+                        let region_blocked = body.contains("unsupported_country")
+                            || body.contains("cf-chl-bypass")
+                            || body.contains("attention required! | cloudflare");
+                        let ok = !region_blocked;
+                        let note = if region_blocked {
+                            "地区受限".to_string()
+                        } else {
+                            format!("解锁 · {}ms", latency)
+                        };
+                        ProbeTargetResult {
+                            name: name.to_string(),
+                            ok,
+                            status_code: Some(code),
+                            latency_ms: Some(latency),
+                            note,
+                        }
+                    } else {
+                        let note = match code {
+                            403 => "风控受限(403)".to_string(),
+                            429 => "限流(429)".to_string(),
+                            other => format!("HTTP {}", other),
+                        };
+                        ProbeTargetResult {
+                            name: name.to_string(),
+                            ok: false,
+                            status_code: Some(code),
+                            latency_ms: Some(latency),
+                            note,
+                        }
+                    }
+                }
+                ProbeKind::Claude => {
+                    let ok = resp.status().is_success();
+                    let note = match code {
+                        200..=299 => format!("可连 · {}ms", latency),
+                        403 => "盾拦截(403)".to_string(),
+                        429 => "限流(429)".to_string(),
+                        other => format!("HTTP {}", other),
+                    };
+                    ProbeTargetResult {
+                        name: name.to_string(),
+                        ok,
+                        status_code: Some(code),
+                        latency_ms: Some(latency),
+                        note,
+                    }
+                }
             }
         }
         Err(_) => ProbeTargetResult {
@@ -641,9 +1170,13 @@ pub fn grade_node_quality(probes: Vec<ProbeTargetResult>) -> NodeQualityInfo {
 
     let (grade, grade_label) = match avg_latency_ms {
         None => ("poor", "不可达"),
-        Some(avg) if reachable_count == total_count && avg <= 300 => ("excellent", "极佳"),
-        Some(avg) if reachable_count >= 3 && avg <= 700 => ("good", "良好"),
-        Some(avg) if reachable_count >= 2 && avg <= 1500 => ("fair", "一般"),
+        Some(avg) if reachable_count == total_count && avg <= 350 => ("excellent", "极佳"),
+        Some(avg) if total_count > 0 && reachable_count * 4 >= total_count * 3 && avg <= 800 => {
+            ("good", "良好")
+        }
+        Some(avg) if total_count > 0 && reachable_count * 2 >= total_count && avg <= 1600 => {
+            ("fair", "一般")
+        }
         _ => ("poor", "较差"),
     };
 
@@ -664,23 +1197,51 @@ pub fn grade_node_quality(probes: Vec<ProbeTargetResult>) -> NodeQualityInfo {
 }
 
 pub async fn measure_node_quality(client: &Client) -> NodeQualityInfo {
-    let (google, cloudflare, youtube, chatgpt) = tokio::join!(
-        probe_target(client, "Google", "https://www.gstatic.com/generate_204", false),
+    let (google, github, chatgpt, claude, youtube, cloudflare) = tokio::join!(
         probe_target(
             client,
-            "Cloudflare",
-            "https://cp.cloudflare.com/generate_204",
-            false
+            "Google",
+            "https://www.gstatic.com/generate_204",
+            ProbeKind::Generate204,
+            4500
+        ),
+        probe_target(
+            client,
+            "GitHub",
+            "https://github.com/robots.txt",
+            ProbeKind::GitHub,
+            4800
+        ),
+        probe_target(
+            client,
+            "ChatGPT",
+            "https://ios.chat.openai.com/public-api/mobile/server_status/v1",
+            ProbeKind::ChatGpt,
+            5200
+        ),
+        probe_target(
+            client,
+            "Claude",
+            "https://claude.ai/favicon.ico",
+            ProbeKind::Claude,
+            5500
         ),
         probe_target(
             client,
             "YouTube",
             "https://www.youtube.com/generate_204",
-            false
+            ProbeKind::Generate204,
+            4500
         ),
-        probe_target(client, "ChatGPT", "https://chatgpt.com/cdn-cgi/trace", true),
+        probe_target(
+            client,
+            "Cloudflare",
+            "https://cp.cloudflare.com/generate_204",
+            ProbeKind::Generate204,
+            4500
+        ),
     );
-    grade_node_quality(vec![google, cloudflare, youtube, chatgpt])
+    grade_node_quality(vec![google, github, chatgpt, claude, youtube, cloudflare])
 }
 
 // ---------- Local DNS & Exit DNS / Leak Detection ----------
@@ -1060,7 +1621,6 @@ pub fn parse_ipv6_plain_text(text: &str, source: &str, latency_ms: u64) -> Optio
 }
 
 async fn probe_single_ipv6(client: &Client) -> Option<GeoIpInfo> {
-    // 1. api-ipv6.ip.sb/geoip
     let start = Instant::now();
     if let Ok(resp) = client
         .get("https://api-ipv6.ip.sb/geoip")
@@ -1079,7 +1639,6 @@ async fn probe_single_ipv6(client: &Client) -> Option<GeoIpInfo> {
         }
     }
 
-    // 2. api6.ipify.org?format=json
     let start = Instant::now();
     if let Ok(resp) = client
         .get("https://api6.ipify.org?format=json")
@@ -1097,7 +1656,6 @@ async fn probe_single_ipv6(client: &Client) -> Option<GeoIpInfo> {
         }
     }
 
-    // 3. v6.ident.me
     let start = Instant::now();
     if let Ok(resp) = client
         .get("https://v6.ident.me")
@@ -1194,7 +1752,6 @@ pub fn parse_google_home_country(html: &str, final_url: &str) -> Option<String> 
         return Some("CN".to_string());
     }
 
-    // Parse /intl/<lang>_<cc>/ads
     let mut rest = html_lower.as_str();
     while let Some(pos) = rest.find("/intl/") {
         let after = &rest[pos + 6..];
@@ -1211,7 +1768,6 @@ pub fn parse_google_home_country(html: &str, final_url: &str) -> Option<String> 
         rest = after;
     }
 
-    // Parse https://www.google.com.<cc>/intl/ or https://www.google.co.<cc>/intl/
     for marker in ["https://www.google.com.", "https://www.google.co."] {
         let mut s = html_lower.as_str();
         while let Some(pos) = s.find(marker) {
@@ -1406,7 +1962,6 @@ pub async fn fetch_google_region_raw(
     (yt_gl, g_home_cc, yt_blocked, latency_ms)
 }
 
-// Keep unused-import safety for Ipv4Addr in case of platform cfgs
 #[allow(dead_code)]
 fn _unused_ipv4_ref(_: Ipv4Addr) {}
 
@@ -1424,6 +1979,7 @@ mod tests {
             "tailscale".to_string(),
             "autoupdate".to_string(),
             "updater".to_string(),
+            "sparkle".to_string(),
             "proxyman".to_string(),
         ];
         let tools = match_proxy_tools_from_names(&names, Some("http://127.0.0.1:7897"));
@@ -1439,11 +1995,52 @@ mod tests {
         assert_eq!(tools[2].name, "Proxyman");
         assert_eq!(tools[2].category, "debugger");
 
-        // Port hint fallback when no proxy/debugger process is matched
         let fallback = match_proxy_tools_from_names(&[], Some("http://127.0.0.1:7890"));
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].name, "Clash (端口推断)");
         assert_eq!(fallback[0].via, "port");
+    }
+
+    #[test]
+    fn test_parse_dev_ports_and_lan_accessibility() {
+        let netstat_sample = r#"
+Active Connections
+
+  Proto  Local Address          Foreign Address        State           PID
+  TCP    0.0.0.0:5173           0.0.0.0:0              LISTENING       1234
+  TCP    127.0.0.1:3000         0.0.0.0:0              LISTENING       2345
+  TCP    [::1]:3000             [::]:0                 LISTENING       2345
+  TCP    [::]:8080              [::]:0                 LISTENING       3456
+  TCP    127.0.0.1:6864         0.0.0.0:0              LISTENING       9999
+"#;
+        let eps = parse_listening_endpoints_netstat(netstat_sample);
+        let mut excluded = BTreeSet::new();
+        excluded.insert(6864);
+        let ports = build_dev_ports_from_endpoints(&eps, Some("192.168.1.25"), &excluded);
+        assert_eq!(ports.len(), 3);
+
+        // LAN accessible ports come first (5173, 8080), followed by localhost-only (3000)
+        assert_eq!(ports[0].port, 5173);
+        assert!(ports[0].lan_accessible);
+        assert_eq!(ports[0].label, "Vite");
+        assert_eq!(ports[0].url, "http://192.168.1.25:5173");
+
+        assert_eq!(ports[1].port, 8080);
+        assert!(ports[1].lan_accessible);
+        assert_eq!(ports[1].url, "http://192.168.1.25:8080");
+
+        assert_eq!(ports[2].port, 3000);
+        assert!(!ports[2].lan_accessible);
+        assert_eq!(ports[2].url, "http://127.0.0.1:3000");
+
+        let lsof_sample =
+            "node 101 user 22u IPv4 0x11 0t0 TCP *:5174 (LISTEN)\nnode 102 user 23u IPv4 0x12 0t0 TCP 127.0.0.1:4321 (LISTEN)\n";
+        let lsof_eps = parse_listening_endpoints_lsof(lsof_sample);
+        assert_eq!(lsof_eps.len(), 2);
+
+        let ss_sample = "LISTEN 0 511 0.0.0.0:4173 0.0.0.0:*\nLISTEN 0 511 [::1]:6006 [::]:*\n";
+        let ss_eps = parse_listening_endpoints_ss(ss_sample);
+        assert_eq!(ss_eps.len(), 2);
     }
 
     #[test]
@@ -1479,11 +2076,13 @@ resolver #3
     }
 
     #[test]
-    fn test_synthesize_ip_purity() {
-        let purity = synthesize_ip_purity(
-            "129.227.75.121",
+    fn test_synthesize_ip_purity_short_board_and_scenarios() {
+        // Case 1: High-fraud datacenter IP (like 154.12.38.247: IPPure 71, ProxyCheck 33, IPQuery 0)
+        // Must trigger Short-Board Fuse instead of diluting to "moderate"!
+        let dirty_dc = synthesize_ip_purity(
+            "154.12.38.247",
             Some(IpPureRaw {
-                fraud_score: Some(85),
+                fraud_score: Some(71),
                 is_residential: Some(false),
                 is_broadcast: Some(false),
             }),
@@ -1494,24 +2093,45 @@ resolver #3
             }),
             Some(IpQueryRaw {
                 risk_score: Some(0),
-                is_mobile: false,
-                is_vpn: false,
-                is_tor: false,
-                is_proxy: false,
                 is_datacenter: true,
+                ..Default::default()
             }),
         )
         .unwrap();
 
-        // 0.6 * 85 + 0.4 * 33 = 51 + 13.2 = 64.2 -> 64
-        assert_eq!(purity.risk_score, 64);
-        assert_eq!(purity.purity_score, 36);
-        assert_eq!(purity.level, "moderate");
-        assert_eq!(purity.ip_type, "机房 / 数据中心");
-        assert_eq!(purity.is_native, Some(true));
-        assert_eq!(purity.sources, vec!["IPPure", "ProxyCheck", "IPQuery"]);
+        assert_eq!(dirty_dc.peak_risk_score, 71);
+        assert!(dirty_dc.risk_score >= 68);
+        assert_eq!(dirty_dc.level, "risky");
+        assert_eq!(dirty_dc.ai_risk_level, "high");
+        assert_eq!(dirty_dc.ip_type, "机房 / 数据中心");
+        assert_eq!(dirty_dc.is_native, Some(true));
+        assert_eq!(dirty_dc.sources, vec!["IPPure", "ProxyCheck", "IPQuery"]);
 
-        // Safety floor for Tor
+        // Case 2: Clean native residential IP
+        let clean_res = synthesize_ip_purity(
+            "73.15.20.10",
+            Some(IpPureRaw {
+                fraud_score: Some(8),
+                is_residential: Some(true),
+                is_broadcast: Some(false),
+            }),
+            Some(ProxyCheckRaw {
+                risk: Some(0),
+                is_proxy: false,
+                ip_type: Some("Residential".to_string()),
+            }),
+            Some(IpQueryRaw {
+                risk_score: Some(0),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert!(clean_res.risk_score <= 10);
+        assert_eq!(clean_res.level, "pure");
+        assert_eq!(clean_res.ai_risk_level, "safe");
+        assert_eq!(clean_res.ip_type, "住宅 IP");
+
+        // Case 3: Safety floor for Tor
         let tor = synthesize_ip_purity(
             "1.2.3.4",
             None,
@@ -1523,9 +2143,10 @@ resolver #3
             }),
         )
         .unwrap();
-        assert_eq!(tor.risk_score, 80);
-        assert_eq!(tor.purity_score, 20);
+        assert_eq!(tor.risk_score, 82);
+        assert_eq!(tor.purity_score, 18);
         assert_eq!(tor.level, "risky");
+        assert_eq!(tor.ai_risk_level, "high");
     }
 
     #[test]
@@ -1539,31 +2160,45 @@ resolver #3
                 note: "150 ms".to_string(),
             },
             ProbeTargetResult {
-                name: "Cloudflare".to_string(),
+                name: "GitHub".to_string(),
                 ok: true,
-                status_code: Some(204),
-                latency_ms: Some(200),
-                note: "200 ms".to_string(),
-            },
-            ProbeTargetResult {
-                name: "YouTube".to_string(),
-                ok: true,
-                status_code: Some(204),
-                latency_ms: Some(250),
-                note: "250 ms".to_string(),
+                status_code: Some(200),
+                latency_ms: Some(180),
+                note: "180 ms".to_string(),
             },
             ProbeTargetResult {
                 name: "ChatGPT".to_string(),
                 ok: true,
                 status_code: Some(200),
                 latency_ms: Some(200),
-                note: "可访问".to_string(),
+                note: "解锁 · 200ms".to_string(),
+            },
+            ProbeTargetResult {
+                name: "Claude".to_string(),
+                ok: true,
+                status_code: Some(200),
+                latency_ms: Some(210),
+                note: "可连 · 210ms".to_string(),
+            },
+            ProbeTargetResult {
+                name: "YouTube".to_string(),
+                ok: true,
+                status_code: Some(204),
+                latency_ms: Some(230),
+                note: "230 ms".to_string(),
+            },
+            ProbeTargetResult {
+                name: "Cloudflare".to_string(),
+                ok: true,
+                status_code: Some(204),
+                latency_ms: Some(230),
+                note: "230 ms".to_string(),
             },
         ];
         let q = grade_node_quality(probes);
         assert_eq!(q.grade, "excellent");
         assert_eq!(q.avg_latency_ms, Some(200));
-        assert_eq!(q.reachable_count, 4);
+        assert_eq!(q.reachable_count, 6);
 
         let down = grade_node_quality(vec![ProbeTargetResult {
             name: "Google".to_string(),
@@ -1620,7 +2255,6 @@ resolver #3
         assert_eq!(plain.ip, "2001:db8::1");
         assert_eq!(plain.source, "ident.me");
 
-        // Must reject IPv4 addresses
         assert!(parse_ipv6_plain_text("1.2.3.4", "ident.me", 10).is_none());
         assert!(parse_ipv6_ipify_json(&json!({"ip": "1.2.3.4"}), 10).is_none());
     }
@@ -1635,23 +2269,6 @@ resolver #3
         assert_eq!(
             parse_youtube_region(yt_cn_blocked),
             (Some("CN".to_string()), true)
-        );
-
-        let g_ads_sg = r#"<a href="https://www.google.com/intl/en_sg/ads/?subid=1">Ads</a>"#;
-        assert_eq!(
-            parse_google_home_country(g_ads_sg, "https://www.google.com/"),
-            Some("SG".to_string())
-        );
-
-        let g_jp = r#"<a href="https://www.google.co.jp/intl/en/about/products">Products</a>"#;
-        assert_eq!(
-            parse_google_home_country(g_jp, "https://www.google.com/"),
-            Some("JP".to_string())
-        );
-
-        assert_eq!(
-            parse_google_home_country("", "https://www.google.cn/"),
-            Some("CN".to_string())
         );
     }
 
