@@ -1,4 +1,9 @@
-use reqwest::{Client, Proxy};
+use crate::diagnostics::{
+    classify_dns_leak, collect_local_dns, detect_proxy_tools, fetch_dns_exit, fetch_ip_purity,
+    fetch_public_ipv6, measure_node_quality, DetectedProxyTool, DnsInfo, IpPurityInfo,
+    NodeQualityInfo, PublicIpv6Info,
+};
+use reqwest::{redirect::Policy, Client, Proxy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -68,6 +73,11 @@ pub struct IpSnapshot {
     pub direct_error: Option<String>,
     pub proxy_error: Option<String>,
     pub proxy_detection: ProxyDetectionResult,
+    pub detected_tools: Vec<DetectedProxyTool>,
+    pub public_ipv6: PublicIpv6Info,
+    pub ip_purity: Option<IpPurityInfo>,
+    pub node_quality: Option<NodeQualityInfo>,
+    pub dns: DnsInfo,
 }
 
 #[tauri::command]
@@ -80,10 +90,18 @@ pub async fn get_ip_info() -> Result<IpSnapshot, String> {
     let (local_ipv4, local_ipv6, primary_interface, interfaces, tun_interfaces) =
         collect_local_network();
     let system_proxy = detect_system_proxy();
+    let detected_tools = detect_proxy_tools(&system_proxy);
+    let local_dns = collect_local_dns();
 
-    let (direct_res, proxy_res) = tokio::join!(
-        fetch_direct_ip(),
-        fetch_proxy_ip(system_proxy.effective_url.as_deref())
+    let direct_client = build_direct_client()?;
+    let global_client = build_proxy_client(system_proxy.effective_url.as_deref())?;
+
+    let (direct_res, proxy_res, public_ipv6, node_quality, dns_exit_res) = tokio::join!(
+        fetch_direct_ip_with_client(&direct_client),
+        fetch_proxy_ip_with_client(&global_client),
+        fetch_public_ipv6(&direct_client, &global_client),
+        measure_node_quality(&global_client),
+        fetch_dns_exit(&global_client),
     );
 
     let (direct_ip, direct_error) = match direct_res {
@@ -103,6 +121,33 @@ pub async fn get_ip_info() -> Result<IpSnapshot, String> {
         proxy_error.as_deref(),
     );
 
+    let target_ip_for_purity = proxy_ip
+        .as_ref()
+        .or(direct_ip.as_ref())
+        .map(|g| g.ip.as_str());
+    let ip_purity = match target_ip_for_purity {
+        Some(ip) => fetch_ip_purity(&global_client, ip).await,
+        None => None,
+    };
+
+    let (exit_dns, exit_error) = match dns_exit_res {
+        Ok(info) => (Some(info), None),
+        Err(err) => (None, Some(err)),
+    };
+    let (leak_status, leak_label, leak_detail) = classify_dns_leak(
+        &proxy_detection.status,
+        proxy_ip.as_ref().and_then(|g| g.country_code.as_deref()),
+        exit_dns.as_ref(),
+    );
+    let dns = DnsInfo {
+        local_servers: local_dns,
+        exit_dns,
+        exit_error,
+        leak_status,
+        leak_label,
+        leak_detail,
+    };
+
     Ok(IpSnapshot {
         checked_at_ms,
         local_ipv4,
@@ -114,6 +159,11 @@ pub async fn get_ip_info() -> Result<IpSnapshot, String> {
         direct_error,
         proxy_error,
         proxy_detection,
+        detected_tools,
+        public_ipv6,
+        ip_purity,
+        node_quality: Some(node_quality),
+        dns,
     })
 }
 
@@ -734,6 +784,7 @@ pub fn parse_ipinfo_json(val: &Value, latency_ms: u64) -> Result<GeoIpInfo, Stri
 fn build_direct_client() -> Result<Client, String> {
     Client::builder()
         .no_proxy()
+        .redirect(Policy::limited(5))
         .user_agent(BROWSER_USER_AGENT)
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
         .build()
@@ -742,6 +793,7 @@ fn build_direct_client() -> Result<Client, String> {
 
 fn build_proxy_client(proxy_url: Option<&str>) -> Result<Client, String> {
     let mut builder = Client::builder()
+        .redirect(Policy::limited(5))
         .user_agent(BROWSER_USER_AGENT)
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS));
     if let Some(url) = proxy_url {
@@ -784,25 +836,23 @@ async fn fetch_from_chain(client: &Client, chain: &[(&str, fn(&Value, u64) -> Re
     Err(errors.join(" | "))
 }
 
-async fn fetch_direct_ip() -> Result<GeoIpInfo, String> {
-    let client = build_direct_client()?;
+async fn fetch_direct_ip_with_client(client: &Client) -> Result<GeoIpInfo, String> {
     let chain: &[(&str, fn(&Value, u64) -> Result<GeoIpInfo, String>)] = &[
         ("https://myip.ipip.net/json", parse_ipip_net_json),
         ("https://ipwho.is/?lang=zh-CN", parse_ipwho_json),
         ("https://api.ip.sb/geoip", parse_ipsb_json),
         ("https://ipinfo.io/json", parse_ipinfo_json),
     ];
-    fetch_from_chain(&client, chain).await
+    fetch_from_chain(client, chain).await
 }
 
-async fn fetch_proxy_ip(proxy_url: Option<&str>) -> Result<GeoIpInfo, String> {
-    let client = build_proxy_client(proxy_url)?;
+async fn fetch_proxy_ip_with_client(client: &Client) -> Result<GeoIpInfo, String> {
     let chain: &[(&str, fn(&Value, u64) -> Result<GeoIpInfo, String>)] = &[
         ("https://ipwho.is/?lang=zh-CN", parse_ipwho_json),
         ("https://api.ip.sb/geoip", parse_ipsb_json),
         ("https://ipinfo.io/json", parse_ipinfo_json),
     ];
-    fetch_from_chain(&client, chain).await
+    fetch_from_chain(client, chain).await
 }
 
 pub fn classify_proxy(

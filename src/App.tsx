@@ -6,7 +6,7 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { exit, relaunch } from "@tauri-apps/plugin-process";
 import { UpdateBanner } from "./components/UpdateBanner";
-import type { GeoIpInfo, IpSnapshot, UpdateState } from "./types";
+import type { DetectedProxyTool, GeoIpInfo, IpSnapshot, UpdateState } from "./types";
 import "./App.css";
 
 const STALE_AFTER_MS = 30_000;
@@ -27,6 +27,12 @@ function formatTime(ms: number): string {
   const mm = String(d.getMinutes()).padStart(2, "0");
   const ss = String(d.getSeconds()).padStart(2, "0");
   return `${hh}:${mm}:${ss}`;
+}
+
+function toolIcon(category: DetectedProxyTool["category"]): string {
+  if (category === "vpn") return "🔒";
+  if (category === "debugger") return "🛠";
+  return "⚡";
 }
 
 async function copyToClipboard(text: string): Promise<void> {
@@ -91,39 +97,42 @@ export default function App() {
     }
   }, []);
 
-  const checkForUpdate = useCallback(async (manual = false) => {
-    setUpdateState((prev) =>
-      prev.phase === "downloading" || prev.phase === "installing"
-        ? prev
-        : { phase: "checking" }
-    );
-    try {
-      const update = await check();
-      if (update) {
-        pendingUpdateRef.current = update;
-        setUpdateState({
-          phase: "available",
-          version: update.version,
-          body: update.body ?? "",
-        });
-      } else {
-        pendingUpdateRef.current = null;
+  const checkForUpdate = useCallback(
+    async (manual = false) => {
+      setUpdateState((prev) =>
+        prev.phase === "downloading" || prev.phase === "installing"
+          ? prev
+          : { phase: "checking" }
+      );
+      try {
+        const update = await check();
+        if (update) {
+          pendingUpdateRef.current = update;
+          setUpdateState({
+            phase: "available",
+            version: update.version,
+            body: update.body ?? "",
+          });
+        } else {
+          pendingUpdateRef.current = null;
+          if (manual) {
+            const ver = appVersion || (await getVersion().catch(() => ""));
+            setUpdateState({ phase: "up-to-date", version: ver || "当前" });
+          } else {
+            setUpdateState({ phase: "idle" });
+          }
+        }
+      } catch (err) {
         if (manual) {
-          const ver = appVersion || (await getVersion().catch(() => ""));
-          setUpdateState({ phase: "up-to-date", version: ver || "当前" });
+          const msg = err instanceof Error ? err.message : String(err);
+          setUpdateState({ phase: "error", message: msg });
         } else {
           setUpdateState({ phase: "idle" });
         }
       }
-    } catch (err) {
-      if (manual) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setUpdateState({ phase: "error", message: msg });
-      } else {
-        setUpdateState({ phase: "idle" });
-      }
-    }
-  }, [appVersion]);
+    },
+    [appVersion]
+  );
 
   const installUpdate = useCallback(async () => {
     const update = pendingUpdateRef.current;
@@ -178,20 +187,59 @@ export default function App() {
     if (snapshot.proxy_detection.detail) {
       lines.push(`状态详情: ${snapshot.proxy_detection.detail}`);
     }
+    if (snapshot.detected_tools.length > 0) {
+      const toolStr = snapshot.detected_tools
+        .map((t) => (t.core ? `${t.name} (${t.core})` : t.name))
+        .join(", ");
+      lines.push(`代理工具: ${toolStr}`);
+    }
     if (snapshot.direct_ip) {
       lines.push(
-        `公网 IP (直连): ${snapshot.direct_ip.ip} (${formatLocation(snapshot.direct_ip)}${
+        `公网 IPv4 (直连): ${snapshot.direct_ip.ip} (${formatLocation(snapshot.direct_ip)}${
           snapshot.direct_ip.isp ? ` · ${snapshot.direct_ip.isp}` : ""
         })`
       );
     }
     if (snapshot.proxy_ip) {
       lines.push(
-        `出口 IP (代理/全球): ${snapshot.proxy_ip.ip} (${formatLocation(snapshot.proxy_ip)}${
+        `出口 IPv4 (代理/全球): ${snapshot.proxy_ip.ip} (${formatLocation(snapshot.proxy_ip)}${
           snapshot.proxy_ip.org || snapshot.proxy_ip.isp
             ? ` · ${snapshot.proxy_ip.org || snapshot.proxy_ip.isp}`
             : ""
         })`
+      );
+    }
+    if (snapshot.public_ipv6.proxy) {
+      lines.push(`公网 IPv6 (代理/全球): ${snapshot.public_ipv6.proxy.ip}`);
+    }
+    if (
+      snapshot.public_ipv6.direct &&
+      snapshot.public_ipv6.direct.ip !== snapshot.public_ipv6.proxy?.ip
+    ) {
+      lines.push(`公网 IPv6 (直连): ${snapshot.public_ipv6.direct.ip}`);
+    }
+    if (!snapshot.public_ipv6.supported) {
+      lines.push("公网 IPv6: 未启用");
+    }
+    if (snapshot.ip_purity) {
+      lines.push(
+        `IP 纯净度: ${snapshot.ip_purity.purity_score}/100 (${snapshot.ip_purity.level_label}) · ${snapshot.ip_purity.ip_type}`
+      );
+    }
+    if (snapshot.node_quality) {
+      lines.push(
+        `节点质量: ${snapshot.node_quality.grade_label} (${snapshot.node_quality.summary})`
+      );
+    }
+    lines.push(`DNS 状态: ${snapshot.dns.leak_label}`);
+    if (snapshot.dns.exit_dns) {
+      lines.push(`DNS 出口: ${snapshot.dns.exit_dns.ip} (${snapshot.dns.exit_dns.geo})`);
+    }
+    if (snapshot.dns.local_servers.length > 0) {
+      lines.push(
+        `本地 DNS: ${snapshot.dns.local_servers
+          .map((s) => `${s.ip} (${s.label})`)
+          .join(", ")}`
       );
     }
     if (snapshot.local_ipv4) {
@@ -204,7 +252,7 @@ export default function App() {
     if (snapshot.local_ipv6) {
       lines.push(`局域网 IPv6: ${snapshot.local_ipv6}`);
     }
-    await handleCopy(lines.join("\n"), "全部 IP 信息");
+    await handleCopy(lines.join("\n"), "全部检测摘要");
   }, [snapshot, handleCopy]);
 
   useEffect(() => {
@@ -249,6 +297,10 @@ export default function App() {
     snapshot?.proxy_ip &&
     snapshot.direct_ip.ip === snapshot.proxy_ip.ip;
 
+  const v6Proxy = snapshot?.public_ipv6.proxy ?? null;
+  const v6Direct = snapshot?.public_ipv6.direct ?? null;
+  const v6BothDiff = Boolean(v6Proxy && v6Direct && v6Proxy.ip !== v6Direct.ip);
+
   return (
     <div className="popover">
       <header className="header">
@@ -265,7 +317,7 @@ export default function App() {
             <div className="brand-title">Check My IP</div>
             <div className="brand-sub">
               {loading
-                ? "正在检测网络…"
+                ? "正在检测网络与质量…"
                 : snapshot
                 ? `更新于 ${formatTime(snapshot.checked_at_ms)}`
                 : "等待检测"}
@@ -277,7 +329,7 @@ export default function App() {
             className="icon-btn"
             onClick={() => void refreshIp()}
             disabled={loading}
-            title="刷新 IP"
+            title="刷新检测"
             type="button"
           >
             <svg
@@ -322,11 +374,7 @@ export default function App() {
       </header>
 
       <main className="content">
-        {error && (
-          <div className="error-box">
-            检测失败：{error}
-          </div>
-        )}
+        {error && <div className="error-box">检测失败：{error}</div>}
 
         <section className={`status-banner status-${proxyStatus}`}>
           <span className="status-dot" />
@@ -337,14 +385,31 @@ export default function App() {
             <div className="status-detail">
               {snapshot
                 ? snapshot.proxy_detection.detail
-                : "并发探测系统代理、虚拟网卡与国内外出口"}
+                : "并发探测代理工具、IP 纯净度、节点质量、DNS 与 IPv6"}
             </div>
+            {snapshot && snapshot.detected_tools.length > 0 && (
+              <div className="tool-chips">
+                {snapshot.detected_tools.map((tool) => (
+                  <span
+                    key={`${tool.name}-${tool.via}`}
+                    className={`tool-chip tool-${tool.category}`}
+                    title={tool.processes.join(", ")}
+                  >
+                    <span aria-hidden="true">{toolIcon(tool.category)}</span>
+                    <span>
+                      {tool.name}
+                      {tool.core && tool.core !== tool.name ? ` · ${tool.core}` : ""}
+                    </span>
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         </section>
 
         <section className="card">
           <div className="card-head">
-            <span className="card-label">公网 IP · 直连出口</span>
+            <span className="card-label">公网 IPv4 · 直连出口</span>
             {snapshot?.direct_ip && (
               <span className="pill">{snapshot.direct_ip.latency_ms} ms</span>
             )}
@@ -383,7 +448,7 @@ export default function App() {
         <section className={`card ${snapshot?.proxy_detection.exit_differs_from_direct ? "card-accent" : ""}`}>
           <div className="card-head">
             <span className="card-label">
-              出口 IP · 代理 / 全球
+              出口 IPv4 · 代理 / 全球
               {snapshot?.proxy_detection.exit_differs_from_direct && (
                 <span className="diff-badge">与直连不同</span>
               )}
@@ -431,6 +496,209 @@ export default function App() {
 
         <section className="card">
           <div className="card-head">
+            <span className="card-label">公网 IPv6</span>
+            {snapshot && (
+              <span className={`badge-xs ${snapshot.public_ipv6.supported ? "badge-ok" : "badge-muted"}`}>
+                {snapshot.public_ipv6.supported ? "支持" : "未启用"}
+              </span>
+            )}
+          </div>
+          {snapshot ? (
+            snapshot.public_ipv6.supported ? (
+              <div className="kv-stack">
+                {v6Proxy && (
+                  <button
+                    className="compact-ip-row"
+                    onClick={() => void handleCopy(v6Proxy.ip, "公网 IPv6")}
+                    title="点击复制"
+                    type="button"
+                  >
+                    <div className="compact-ip-main">
+                      <span className="row-tag">{v6BothDiff ? "代理" : "出口"}</span>
+                      <span className="ip-mono-sm">{v6Proxy.ip}</span>
+                    </div>
+                    <div className="compact-ip-meta">
+                      <span>{v6Proxy.flag}</span>
+                      {v6Proxy.country && <span>{v6Proxy.country}</span>}
+                      <span>{v6Proxy.latency_ms} ms</span>
+                    </div>
+                  </button>
+                )}
+                {v6Direct && (!v6Proxy || v6BothDiff) && (
+                  <button
+                    className="compact-ip-row"
+                    onClick={() => void handleCopy(v6Direct.ip, "直连 IPv6")}
+                    title="点击复制"
+                    type="button"
+                  >
+                    <div className="compact-ip-main">
+                      <span className="row-tag">直连</span>
+                      <span className="ip-mono-sm">{v6Direct.ip}</span>
+                    </div>
+                    <div className="compact-ip-meta">
+                      <span>{v6Direct.flag}</span>
+                      {v6Direct.country && <span>{v6Direct.country}</span>}
+                      <span>{v6Direct.latency_ms} ms</span>
+                    </div>
+                  </button>
+                )}
+                <div className="meta-sub">{snapshot.public_ipv6.note}</div>
+              </div>
+            ) : (
+              <div className="empty-text">{snapshot.public_ipv6.note}</div>
+            )
+          ) : (
+            <div className="skeleton" />
+          )}
+        </section>
+
+        <section className="card">
+          <div className="card-head">
+            <span className="card-label">IP 纯净度 & 节点质量</span>
+            {snapshot?.ip_purity && (
+              <span className={`badge-xs purity-${snapshot.ip_purity.level}`}>
+                {snapshot.ip_purity.level_label}
+              </span>
+            )}
+          </div>
+
+          {snapshot?.ip_purity ? (
+            <div className="purity-block">
+              <div className="purity-head">
+                <div className="purity-score-line">
+                  <span className="purity-score">{snapshot.ip_purity.purity_score}</span>
+                  <span className="purity-unit">/ 100 纯净</span>
+                </div>
+                <span className="meta-sub">风险分 {snapshot.ip_purity.risk_score}</span>
+              </div>
+              <div className="purity-track">
+                <div
+                  className={`purity-fill purity-fill-${snapshot.ip_purity.level}`}
+                  style={{ width: `${snapshot.ip_purity.purity_score}%` }}
+                />
+              </div>
+              <div className="tag-row">
+                <span className="info-tag">{snapshot.ip_purity.ip_type}</span>
+                {snapshot.ip_purity.is_native !== null && (
+                  <span className={`info-tag ${snapshot.ip_purity.is_native ? "tag-good" : "tag-warn"}`}>
+                    {snapshot.ip_purity.is_native ? "原生 IP" : "广播 IP"}
+                  </span>
+                )}
+                {snapshot.ip_purity.is_vpn && <span className="info-tag tag-warn">VPN</span>}
+                {snapshot.ip_purity.is_proxy && <span className="info-tag tag-warn">Proxy</span>}
+                {snapshot.ip_purity.is_tor && <span className="info-tag tag-bad">Tor</span>}
+                {snapshot.ip_purity.is_mobile && <span className="info-tag tag-good">Mobile</span>}
+              </div>
+              <div className="source-scores">
+                {snapshot.ip_purity.ippure_fraud_score !== null && (
+                  <span>IPPure 欺诈 {snapshot.ip_purity.ippure_fraud_score}</span>
+                )}
+                {snapshot.ip_purity.proxycheck_risk !== null && (
+                  <span>ProxyCheck 风险 {snapshot.ip_purity.proxycheck_risk}</span>
+                )}
+                {snapshot.ip_purity.ipquery_risk_score !== null && (
+                  <span>IPQuery 风险 {snapshot.ip_purity.ipquery_risk_score}</span>
+                )}
+              </div>
+            </div>
+          ) : loading ? (
+            <div className="skeleton" />
+          ) : (
+            <div className="empty-text">暂无纯净度评分数据</div>
+          )}
+
+          {snapshot?.node_quality && (
+            <div className="quality-block">
+              <div className="quality-head">
+                <span className="sub-label">节点质量 · {snapshot.node_quality.summary}</span>
+                <span className={`badge-xs grade-${snapshot.node_quality.grade}`}>
+                  {snapshot.node_quality.grade_label}
+                </span>
+              </div>
+              <div className="probe-grid">
+                {snapshot.node_quality.probes.map((probe) => (
+                  <div key={probe.name} className={`probe-cell ${probe.ok ? "is-ok" : "is-fail"}`}>
+                    <span className="probe-name">
+                      <span className={`probe-dot ${probe.ok ? "dot-ok" : "dot-fail"}`} />
+                      {probe.name}
+                    </span>
+                    <span className="probe-note">{probe.note}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+
+        <section className="card">
+          <div className="card-head">
+            <span className="card-label">DNS 检测</span>
+            {snapshot && (
+              <span className={`badge-xs dns-${snapshot.dns.leak_status}`}>
+                {snapshot.dns.leak_label}
+              </span>
+            )}
+          </div>
+          {snapshot ? (
+            <>
+              {snapshot.dns.exit_dns ? (
+                <button
+                  className="compact-ip-row"
+                  onClick={() =>
+                    void handleCopy(snapshot.dns.exit_dns!.ip, "DNS 出口 IP")
+                  }
+                  title="点击复制"
+                  type="button"
+                >
+                  <div className="compact-ip-main">
+                    <span className="row-tag">出口</span>
+                    <span className="ip-mono-sm">{snapshot.dns.exit_dns.ip}</span>
+                  </div>
+                  <div className="compact-ip-meta">
+                    <span>{snapshot.dns.exit_dns.latency_ms} ms</span>
+                  </div>
+                </button>
+              ) : (
+                <div className="empty-text">
+                  {snapshot.dns.exit_error || "未能获取 DNS 出口"}
+                </div>
+              )}
+              {snapshot.dns.exit_dns && (
+                <div className="meta-sub dns-geo">{snapshot.dns.exit_dns.geo}</div>
+              )}
+              {snapshot.dns.exit_dns?.edns_ip && (
+                <div className="meta-sub">
+                  EDNS: {snapshot.dns.exit_dns.edns_ip}
+                  {snapshot.dns.exit_dns.edns_geo
+                    ? ` · ${snapshot.dns.exit_dns.edns_geo}`
+                    : ""}
+                </div>
+              )}
+              <div className="meta-sub dns-detail">{snapshot.dns.leak_detail}</div>
+              {snapshot.dns.local_servers.length > 0 && (
+                <div className="dns-chips">
+                  {snapshot.dns.local_servers.map((srv) => (
+                    <button
+                      key={srv.ip}
+                      className="dns-chip"
+                      onClick={() => void handleCopy(srv.ip, `本地 DNS ${srv.ip}`)}
+                      title="点击复制"
+                      type="button"
+                    >
+                      <span className="dns-chip-ip">{srv.ip}</span>
+                      <span className="dns-chip-label">{srv.label}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="skeleton" />
+          )}
+        </section>
+
+        <section className="card">
+          <div className="card-head">
             <span className="card-label">局域网 IP</span>
             {snapshot?.primary_interface && (
               <span className="pill">{snapshot.primary_interface}</span>
@@ -452,6 +720,21 @@ export default function App() {
             <div className="empty-text">未检测到局域网 IPv4</div>
           )}
 
+          {snapshot?.local_ipv6 && (
+            <button
+              className="compact-ip-row local-v6-row"
+              onClick={() => void handleCopy(snapshot.local_ipv6!, "局域网 IPv6")}
+              title="点击复制"
+              type="button"
+            >
+              <div className="compact-ip-main">
+                <span className="row-tag">IPv6</span>
+                <span className="ip-mono-sm">{snapshot.local_ipv6}</span>
+              </div>
+              <span className="copy-hint-inline">复制</span>
+            </button>
+          )}
+
           {snapshot && snapshot.interfaces.length > 0 && (
             <div className="if-section">
               <button
@@ -460,7 +743,9 @@ export default function App() {
                 type="button"
               >
                 <span>
-                  {showInterfaces ? "收起网卡列表" : `查看全部活跃网卡 (${snapshot.interfaces.length})`}
+                  {showInterfaces
+                    ? "收起网卡列表"
+                    : `查看全部活跃网卡 (${snapshot.interfaces.length})`}
                 </span>
                 <span>{showInterfaces ? "▲" : "▼"}</span>
               </button>

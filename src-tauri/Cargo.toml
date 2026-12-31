@@ -1,6 +1,6 @@
 [package]
 name = "check-my-ip"
-version = "0.1.0"
+version = "0.2.0"
 description = "Cross-platform system tray utility to inspect LAN IP, public IP, proxy detection, and GeoIP location."
 authors = ["ahao430"]
 edition = "2021"

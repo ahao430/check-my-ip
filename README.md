@@ -8,11 +8,21 @@
 - **双通道公网 IP 与归属地定位**：
   - 直连通道（绕过系统代理）优先通过 `ipip.net`，失败自动回退至 `ipwho.is` / `ip.sb` / `ipinfo.io`。
   - 代理 / 全球出口通道优先走检测到的系统代理，通过 `ipwho.is`（中文地区）/ `ip.sb` / `ipinfo.io` 获取国家国旗、省/州、城市、运营商/ASN 与时区。
-- **智能代理与 VPN 检测**：
+- **智能代理与 VPN / 代理工具检测**：
   - 自动检测系统代理（macOS `scutil --proxy`、Windows 注册表、Linux `gsettings` 及环境变量 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`）。
+  - 自动识别运行中的代理 / VPN / 抓包工具（Clash Verge、Mihomo、ClashX、Surge、Stash、Shadowrocket、v2rayN/U/A、Xray、sing-box、NekoBox/NekoRay、Hiddify、Karing、Tailscale、WireGuard、Cloudflare WARP、Charles、Proxyman、mitmproxy、Whistle 等），并支持根据代理端口推断。
   - 自动识别带有效 IPv4 地址的虚拟网卡（`utun`/`tun`/`wg`/`tailscale`/`clash`/`mihomo` 等）。
   - 对比国内外出口 IP 是否一致，区分「直连网络」「系统代理已开启」「代理 / 分流生效 (TUN/VPN)」「系统代理连接异常」。
-- **局域网与活跃网卡列表**：展示主局域网 IPv4 及网卡名称，支持展开查看全部活跃网卡（IPv4 / IPv6 / TUN 标记）。
+- **公网 IPv6 与局域网 IPv6 检测**：
+  - 并发探测直连与代理/全球公网 IPv6（`api-ipv6.ip.sb` / `api6.ipify.org` / `v6.ident.me`），并在局域网卡片中突出展示本地 IPv6。
+- **IP 纯净度与风险画像**：
+  - 并发聚合 `IPPure`、`ProxyCheck`、`IPQuery` 多源评分，综合计算纯净度与风险分，标注住宅 / 商业 / 机房 / 移动网络、原生 / 广播 IP 及 VPN / Proxy / Tor 风险标记。
+- **代理节点质量测速**：
+  - 并发探测 `Google`、`Cloudflare`、`YouTube`、`ChatGPT` 可达性与延迟，给出节点质量评级（极佳 / 良好 / 一般 / 较差）。
+- **DNS 出口与泄漏检测**：
+  - 读取本机 DNS 配置并标注常见服务商（Clash Fake-IP、Tailscale MagicDNS、Cloudflare、Google、阿里 DNS、腾讯 DNSPod、内网 DNS 等）。
+  - 探测出口 DNS 解析器（`edns.ip-api.com`），当代理出口在海外而 DNS 由国内运营商解析时提示「疑似 DNS 泄漏」。
+- **局域网与活跃网卡列表**：展示主局域网 IPv4 / IPv6 及网卡名称，支持展开查看全部活跃网卡（IPv4 / IPv6 / TUN 标记）。
 - **一键复制**：点击任意 IP 或顶部复制按钮即可复制对应内容或完整检测摘要。
 - **内置原位自动更新**：集成 `tauri-plugin-updater` 与固定 Ed25519 签名，无需卸载重装，面板内直接展示更新进度并重启生效。
 

@@ -72,7 +72,7 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 12px 14px 10px;
+  padding: 11px 14px 9px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
 }
@@ -158,7 +158,7 @@ body,
   padding: 10px 12px;
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 8px;
 }
 
 .content::-webkit-scrollbar {
@@ -247,11 +247,49 @@ body,
   word-break: break-all;
 }
 
+.tool-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.tool-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.tool-proxy {
+  background: var(--accent-soft);
+  border-color: rgba(37, 99, 235, 0.28);
+  color: var(--accent);
+}
+
+.tool-vpn {
+  background: var(--green-soft);
+  border-color: rgba(16, 185, 129, 0.28);
+  color: var(--green);
+}
+
+.tool-debugger {
+  background: var(--amber-soft);
+  border-color: rgba(245, 158, 11, 0.3);
+  color: var(--amber);
+}
+
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 11px;
-  padding: 10px 12px;
+  padding: 9px 11px;
   box-shadow: var(--shadow);
 }
 
@@ -264,7 +302,7 @@ body,
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  margin-bottom: 6px;
+  margin-bottom: 5px;
 }
 
 .card-label {
@@ -304,6 +342,49 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
+.badge-xs {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.badge-ok,
+.purity-pure,
+.grade-excellent,
+.dns-safe {
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.purity-good,
+.grade-good,
+.dns-direct {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.purity-moderate,
+.grade-fair {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.purity-risky,
+.grade-poor,
+.dns-leaked {
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.badge-muted,
+.dns-unknown {
+  background: var(--bg);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+
 .ip-value {
   width: 100%;
   display: flex;
@@ -327,20 +408,23 @@ body,
 
 .ip-mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 16px;
+  font-size: 15.5px;
   font-weight: 700;
   letter-spacing: -0.01em;
   user-select: text;
 }
 
-.copy-hint {
+.copy-hint,
+.copy-hint-inline {
   font-size: 10px;
   color: var(--accent);
   opacity: 0;
   transition: opacity 0.14s;
+  flex-shrink: 0;
 }
 
-.ip-value:hover .copy-hint {
+.ip-value:hover .copy-hint,
+.compact-ip-row:hover .copy-hint-inline {
   opacity: 1;
 }
 
@@ -348,7 +432,7 @@ body,
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-top: 4px;
+  margin-top: 3px;
   font-size: 12px;
   font-weight: 500;
   color: var(--text-secondary);
@@ -364,7 +448,7 @@ body,
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-top: 4px;
+  margin-top: 3px;
   font-size: 11px;
   color: var(--text-muted);
 }
@@ -381,8 +465,293 @@ body,
   flex-shrink: 0;
 }
 
+.kv-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.compact-ip-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 5px 8px;
+  cursor: pointer;
+  color: var(--text);
+  text-align: left;
+  transition: background 0.14s;
+}
+
+.compact-ip-row:hover {
+  background: var(--surface-hover);
+}
+
+.compact-ip-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.row-tag {
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.ip-mono-sm {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+
+.compact-ip-meta {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.local-v6-row {
+  margin-top: 6px;
+}
+
+.purity-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.purity-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.purity-score-line {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+}
+
+.purity-score {
+  font-size: 18px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+}
+
+.purity-unit {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.purity-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.purity-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.purity-fill-pure {
+  background: var(--green);
+}
+
+.purity-fill-good {
+  background: var(--accent);
+}
+
+.purity-fill-moderate {
+  background: var(--amber);
+}
+
+.purity-fill-risky {
+  background: var(--red);
+}
+
+.tag-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.info-tag {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.tag-good {
+  background: var(--green-soft);
+  border-color: rgba(16, 185, 129, 0.24);
+  color: var(--green);
+}
+
+.tag-warn {
+  background: var(--amber-soft);
+  border-color: rgba(245, 158, 11, 0.26);
+  color: var(--amber);
+}
+
+.tag-bad {
+  background: var(--red-soft);
+  border-color: rgba(239, 68, 68, 0.26);
+  color: var(--red);
+}
+
+.source-scores {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 10px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.quality-block {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid var(--border);
+}
+
+.quality-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.sub-label {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.probe-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+}
+
+.probe-cell {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 10.5px;
+}
+
+.probe-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.probe-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.dot-ok {
+  background: var(--green);
+}
+
+.dot-fail {
+  background: var(--red);
+}
+
+.probe-note {
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.probe-cell.is-fail .probe-note {
+  color: var(--red);
+}
+
+.dns-geo {
+  color: var(--text-secondary);
+  margin-top: 4px;
+}
+
+.dns-detail {
+  line-height: 1.35;
+}
+
+.dns-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.dns-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  border-radius: 6px;
+  padding: 3px 6px;
+  font-size: 10px;
+  cursor: pointer;
+  color: var(--text-secondary);
+}
+
+.dns-chip:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.dns-chip-ip {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-weight: 600;
+}
+
+.dns-chip-label {
+  color: var(--text-muted);
+}
+
 .skeleton {
-  height: 24px;
+  height: 22px;
   border-radius: 6px;
   background: linear-gradient(90deg, var(--bg) 25%, var(--border) 50%, var(--bg) 75%);
   background-size: 200% 100%;

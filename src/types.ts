@@ -40,6 +40,82 @@ export interface ProxyDetectionResult {
   exit_differs_from_direct: boolean;
 }
 
+export interface DetectedProxyTool {
+  name: string;
+  category: "proxy" | "vpn" | "debugger" | string;
+  processes: string[];
+  core: string | null;
+  via: "process" | "port" | string;
+}
+
+export interface PublicIpv6Info {
+  supported: boolean;
+  direct: GeoIpInfo | null;
+  proxy: GeoIpInfo | null;
+  note: string;
+}
+
+export interface IpPurityInfo {
+  ip: string;
+  purity_score: number;
+  risk_score: number;
+  level: "pure" | "good" | "moderate" | "risky" | string;
+  level_label: string;
+  ip_type: string;
+  is_native: boolean | null;
+  is_residential: boolean | null;
+  is_datacenter: boolean;
+  is_proxy: boolean;
+  is_vpn: boolean;
+  is_tor: boolean;
+  is_mobile: boolean;
+  ippure_fraud_score: number | null;
+  proxycheck_risk: number | null;
+  ipquery_risk_score: number | null;
+  sources: string[];
+}
+
+export interface ProbeTargetResult {
+  name: string;
+  ok: boolean;
+  status_code: number | null;
+  latency_ms: number | null;
+  note: string;
+}
+
+export interface NodeQualityInfo {
+  grade: "excellent" | "good" | "fair" | "poor" | string;
+  grade_label: string;
+  avg_latency_ms: number | null;
+  reachable_count: number;
+  total_count: number;
+  summary: string;
+  probes: ProbeTargetResult[];
+}
+
+export interface LocalDnsServer {
+  ip: string;
+  label: string;
+  interface: string | null;
+}
+
+export interface ExitDnsInfo {
+  ip: string;
+  geo: string;
+  edns_ip: string | null;
+  edns_geo: string | null;
+  latency_ms: number;
+}
+
+export interface DnsInfo {
+  local_servers: LocalDnsServer[];
+  exit_dns: ExitDnsInfo | null;
+  exit_error: string | null;
+  leak_status: "direct" | "safe" | "leaked" | "unknown" | string;
+  leak_label: string;
+  leak_detail: string;
+}
+
 export interface IpSnapshot {
   checked_at_ms: number;
   local_ipv4: string | null;
@@ -51,6 +127,11 @@ export interface IpSnapshot {
   direct_error: string | null;
   proxy_error: string | null;
   proxy_detection: ProxyDetectionResult;
+  detected_tools: DetectedProxyTool[];
+  public_ipv6: PublicIpv6Info;
+  ip_purity: IpPurityInfo | null;
+  node_quality: NodeQualityInfo | null;
+  dns: DnsInfo;
 }
 
 export type UpdateState =
