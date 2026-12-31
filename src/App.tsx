@@ -12,6 +12,8 @@ import "./App.css";
 
 const STALE_AFTER_MS = 30_000;
 const GITHUB_REPO_URL = "https://github.com/ahao430/check-my-ip";
+const CUSTOM_PROXY_STORAGE_KEY = "check-my-ip.custom-proxy";
+const PROXY_PRESETS = ["7890", "7897", "10808", "6152"];
 
 function formatLocation(geo: GeoIpInfo): string {
   const parts: string[] = [];
@@ -50,14 +52,28 @@ export default function App() {
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [showInterfaces, setShowInterfaces] = useState<boolean>(false);
+  const [customProxy, setCustomProxy] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(CUSTOM_PROXY_STORAGE_KEY) ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const [proxyInput, setProxyInput] = useState<string>(customProxy);
+  const [showProxyConfig, setShowProxyConfig] = useState<boolean>(false);
   const [appVersion, setAppVersion] = useState<string>("");
   const [toast, setToast] = useState<string | null>(null);
   const [updateState, setUpdateState] = useState<UpdateState>({ phase: "idle" });
 
   const lastCheckedRef = useRef<number>(0);
   const inFlightRef = useRef<boolean>(false);
+  const customProxyRef = useRef<string>(customProxy);
   const pendingUpdateRef = useRef<Update | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    customProxyRef.current = customProxy;
+  }, [customProxy]);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -90,13 +106,18 @@ export default function App() {
     }
   }, []);
 
-  const refreshIp = useCallback(async () => {
+  const refreshIp = useCallback(async (overrideProxy?: string) => {
     if (inFlightRef.current) return;
     inFlightRef.current = true;
     setLoading(true);
     setError(null);
+    const activeProxy = (
+      overrideProxy !== undefined ? overrideProxy : customProxyRef.current
+    ).trim();
     try {
-      const data = await invoke<IpSnapshot>("get_ip_info");
+      const data = await invoke<IpSnapshot>("get_ip_info", {
+        customProxy: activeProxy || null,
+      });
       setSnapshot(data);
       lastCheckedRef.current = Date.now();
     } catch (err) {
@@ -106,6 +127,32 @@ export default function App() {
       inFlightRef.current = false;
     }
   }, []);
+
+  const applyCustomProxy = useCallback(
+    (value: string) => {
+      const trimmed = value.trim();
+      customProxyRef.current = trimmed;
+      setCustomProxy(trimmed);
+      setProxyInput(trimmed);
+      setShowProxyConfig(false);
+      try {
+        if (trimmed) {
+          window.localStorage.setItem(CUSTOM_PROXY_STORAGE_KEY, trimmed);
+        } else {
+          window.localStorage.removeItem(CUSTOM_PROXY_STORAGE_KEY);
+        }
+      } catch {
+        // ignore storage errors
+      }
+      showToast(trimmed ? `已切换代理: ${trimmed}` : "已切回自动检测系统代理");
+      void refreshIp(trimmed);
+    },
+    [refreshIp, showToast]
+  );
+
+  const resetAutoProxy = useCallback(() => {
+    applyCustomProxy("");
+  }, [applyCustomProxy]);
 
   const checkForUpdate = useCallback(
     async (manual = false) => {
@@ -549,10 +596,68 @@ export default function App() {
                 <span>{snapshot ? snapshot.proxy_detection.label : "检测中…"}</span>
               </span>
             </span>
-            {snapshot?.proxy_ip && (
-              <span className="pill">{snapshot.proxy_ip.latency_ms} ms</span>
-            )}
+            <div className="card-head-right">
+              <button
+                className={`proxy-cfg-btn ${customProxy ? "is-manual" : ""}`}
+                onClick={() => {
+                  setProxyInput(customProxy);
+                  setShowProxyConfig((v) => !v);
+                }}
+                title="配置代理端口（默认自动检测系统代理）"
+                type="button"
+              >
+                {customProxy ? "手动" : "端口"}
+              </button>
+              {snapshot?.proxy_ip && (
+                <span className="pill">{snapshot.proxy_ip.latency_ms} ms</span>
+              )}
+            </div>
           </div>
+
+          {showProxyConfig && (
+            <div className="proxy-config-box">
+              <div className="proxy-config-hint">
+                默认自动读取系统代理；可输入端口（如 7890）或完整地址
+              </div>
+              <div className="proxy-presets">
+                <button
+                  className={`preset-chip ${!customProxy ? "is-active" : ""}`}
+                  onClick={resetAutoProxy}
+                  type="button"
+                >
+                  自动
+                </button>
+                {PROXY_PRESETS.map((port) => (
+                  <button
+                    key={port}
+                    className={`preset-chip ${customProxy === port ? "is-active" : ""}`}
+                    onClick={() => applyCustomProxy(port)}
+                    type="button"
+                  >
+                    {port}
+                  </button>
+                ))}
+              </div>
+              <form
+                className="proxy-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  applyCustomProxy(proxyInput);
+                }}
+              >
+                <input
+                  className="proxy-input"
+                  value={proxyInput}
+                  onChange={(e) => setProxyInput(e.target.value)}
+                  placeholder="如 7890 或 socks5://127.0.0.1:7891"
+                  spellCheck={false}
+                />
+                <button className="btn-primary-xs" type="submit">
+                  应用
+                </button>
+              </form>
+            </div>
+          )}
 
           <div className="status-detail">
             {snapshot
