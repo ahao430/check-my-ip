@@ -1,4 +1,4 @@
-use crate::ip::{build_proxy_client, collect_ip_snapshot, collect_local_network, detect_system_proxy, IpSnapshot};
+use crate::ip::{build_proxy_client, collect_ip_snapshot, collect_local_network, resolve_effective_proxy, IpSnapshot};
 use crate::tray::update_tray_indicator;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -390,7 +390,7 @@ pub fn on_manual_snapshot(app: &AppHandle, snap: &IpSnapshot) {
 }
 
 async fn fast_probe_signature() -> String {
-    let sys_proxy = detect_system_proxy();
+    let sys_proxy = resolve_effective_proxy(None);
     let (local_v4, _, _, _, tuns) = collect_local_network();
     let proxy_url = sys_proxy.effective_url.clone().unwrap_or_default();
 

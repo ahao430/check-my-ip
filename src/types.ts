@@ -275,6 +275,52 @@ export interface NodeHistoryEntry {
   seen_count: number;
 }
 
+export interface UnlockServiceResult {
+  name: string;
+  status: "unlocked" | "originals_only" | "blocked" | "unknown" | string;
+  label: string;
+  region: string | null;
+  latency_ms: number | null;
+  detail: string;
+}
+
+export interface StabilityResult {
+  sent: number;
+  received: number;
+  loss_percent: number;
+  min_ms: number | null;
+  avg_ms: number | null;
+  max_ms: number | null;
+  jitter_ms: number | null;
+  samples: Array<number | null>;
+  grade: "stable" | "fair" | "unstable" | string;
+  grade_label: string;
+}
+
+export interface DomainProbeResult {
+  ok: boolean;
+  status_code: number | null;
+  latency_ms: number | null;
+  error: string | null;
+}
+
+export interface DomainRouteResult {
+  host: string;
+  resolved_ips: string[];
+  is_fake_ip: boolean;
+  direct: DomainProbeResult;
+  proxy: DomainProbeResult;
+  route_hint: string;
+}
+
+export interface WebRtcLeakResult {
+  status: "safe" | "leaked" | "disabled" | "unknown" | string;
+  label: string;
+  detail: string;
+  public_ips: string[];
+  local_candidates: string[];
+}
+
 export type UpdateState =
   | { phase: "idle" }
   | { phase: "checking" }

@@ -8,6 +8,7 @@ import { check, type Update } from "@tauri-apps/plugin-updater";
 import { exit, relaunch } from "@tauri-apps/plugin-process";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { BatchCheckPanel } from "./components/BatchCheckPanel";
+import { ToolboxPanel } from "./components/ToolboxPanel";
 import type {
   DetectedProxyTool,
   GeoIpInfo,
@@ -19,9 +20,9 @@ import type {
 import "./App.css";
 
 const STALE_AFTER_MS = 30_000;
-const GITHUB_REPO_URL = "https://github.com/ahao430/check-my-ip";
+const GITHUB_REPO_URL = "https://github.com/2879966312/check-my-ip";
 
-type MainTab = "overview" | "nodes" | "details";
+type MainTab = "overview" | "nodes" | "tools" | "details";
 type NodesSubTab = "history" | "batch";
 
 function formatLocation(geo: GeoIpInfo, privacy: boolean): string {
@@ -89,6 +90,15 @@ export default function App() {
 
   const [pinned, setPinned] = useState<boolean>(false);
   const [privacyMode, setPrivacyMode] = useState<boolean>(false);
+  const [showTrayStatus, setShowTrayStatus] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("cmi_show_tray_status") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const [customProxy, setCustomProxy] = useState<string>("");
+  const [customProxyDraft, setCustomProxyDraft] = useState<string>("");
   const [editingIp, setEditingIp] = useState<string | null>(null);
   const [editingLabel, setEditingLabel] = useState<string>("");
 
@@ -143,13 +153,19 @@ export default function App() {
     }
   }, []);
 
-  const refreshIp = useCallback(async () => {
+  const refreshIp = useCallback(async (overrideProxy?: string | null) => {
     if (inFlightRef.current) return;
     inFlightRef.current = true;
     setLoading(true);
     setError(null);
     try {
-      const data = await invoke<IpSnapshot>("get_ip_info");
+      const proxyArg =
+        overrideProxy === undefined
+          ? customProxy.trim() || null
+          : overrideProxy?.trim() || null;
+      const data = await invoke<IpSnapshot>("get_ip_info", {
+        customProxy: proxyArg,
+      });
       setSnapshot(data);
       lastCheckedRef.current = Date.now();
     } catch (err) {
@@ -158,7 +174,63 @@ export default function App() {
       setLoading(false);
       inFlightRef.current = false;
     }
-  }, []);
+  }, [customProxy]);
+
+  const applyCustomProxy = useCallback(
+    async (raw: string) => {
+      const trimmed = raw.trim();
+      try {
+        const saved = await invoke<string | null>("set_custom_proxy", {
+          proxy: trimmed || null,
+        });
+        const nextVal = saved ?? "";
+        setCustomProxy(nextVal);
+        setCustomProxyDraft(nextVal);
+        showToast(nextVal ? `已指定代理：${nextVal}` : "已切回自动识别系统代理");
+        await refreshIp(nextVal || null);
+      } catch (err) {
+        showToast(`代理格式无效：${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [refreshIp, showToast]
+  );
+
+  const syncTrayStatus = useCallback(
+    (snap: IpSnapshot | null, showTitle: boolean, privacy: boolean) => {
+      if (!snap) return;
+      let title: string | null = null;
+      let tooltip = "Check My IP · 网络哨兵运行中";
+      if (snap.proxy_detection.status === "system_proxy_error") {
+        title = "⚠ 异常";
+        tooltip = `Check My IP · ${snap.proxy_detection.label}`;
+      } else if (snap.proxy_ip) {
+        const ms = snap.node_quality?.avg_latency_ms ?? snap.proxy_ip.latency_ms;
+        const sentTag = snap.google_region.status === "sent_to_cn" ? " ⚠CN" : "";
+        const purityTag = snap.ip_purity ? ` · 纯净 ${snap.ip_purity.purity_score}` : "";
+        if (privacy) {
+          title = `🔒 ${ms}ms${sentTag}`;
+          tooltip = `Check My IP · 隐私模式 · ${ms}ms${purityTag}`;
+        } else {
+          const flag = snap.proxy_ip.flag || "🌐";
+          title = `${flag} ${ms}ms${sentTag}`;
+          tooltip = `Check My IP · ${flag} ${snap.proxy_ip.ip} · ${ms}ms${purityTag}`;
+        }
+      } else if (snap.direct_ip) {
+        if (privacy) {
+          title = "🔒 直连";
+          tooltip = "Check My IP · 隐私模式 · 直连";
+        } else {
+          title = `${snap.direct_ip.flag || "🌐"} 直连`;
+          tooltip = `Check My IP · 直连 ${snap.direct_ip.ip}`;
+        }
+      }
+      void invoke("set_tray_status", {
+        title: showTitle ? title : null,
+        tooltip,
+      }).catch(() => {});
+    },
+    []
+  );
 
   const togglePin = useCallback(async () => {
     const next = !pinned;
@@ -355,6 +427,13 @@ export default function App() {
     void invoke<boolean>("get_window_pinned")
       .then((p) => setPinned(p))
       .catch(() => {});
+    void invoke<string | null>("get_custom_proxy")
+      .then((p) => {
+        const val = p ?? "";
+        setCustomProxy(val);
+        setCustomProxyDraft(val);
+      })
+      .catch(() => {});
     void invoke<SentinelStatus>("get_sentinel_status")
       .then((s) => setSentinel(s))
       .catch(() => {});
@@ -406,6 +485,10 @@ export default function App() {
       unlisteners.forEach((fn) => fn());
     };
   }, [refreshIp, checkForUpdate]);
+
+  useEffect(() => {
+    syncTrayStatus(snapshot, showTrayStatus, privacyMode);
+  }, [snapshot, showTrayStatus, privacyMode, syncTrayStatus]);
 
   const currentExitGeo = snapshot?.proxy_ip ?? snapshot?.direct_ip ?? null;
   const currentExitIp = currentExitGeo?.ip ?? null;
@@ -560,6 +643,51 @@ export default function App() {
                 onChange={(e) => void updateSentinelSetting({ strict_ai_mode: e.target.checked })}
               />
             </label>
+            <label className="settings-toggle">
+              <span>托盘图标旁实时状态</span>
+              <input
+                type="checkbox"
+                checked={showTrayStatus}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setShowTrayStatus(next);
+                  try {
+                    localStorage.setItem("cmi_show_tray_status", next ? "1" : "0");
+                  } catch {
+                    // ignore
+                  }
+                }}
+              />
+            </label>
+            <div className="settings-divider" />
+            <div className="settings-section-title">手动代理（留空自动识别）</div>
+            <form
+              className="settings-proxy-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void applyCustomProxy(customProxyDraft);
+              }}
+            >
+              <input
+                className="settings-proxy-input"
+                value={customProxyDraft}
+                onChange={(e) => setCustomProxyDraft(e.target.value)}
+                placeholder="如 7890 / 6864 / socks5://..."
+                spellCheck={false}
+              />
+              <button className="settings-proxy-btn" type="submit">
+                应用
+              </button>
+            </form>
+            {customProxy && (
+              <button
+                className="settings-item"
+                onClick={() => void applyCustomProxy("")}
+                type="button"
+              >
+                清除手动代理（恢复自动）
+              </button>
+            )}
             <div className="settings-divider" />
             <button className="settings-item" onClick={() => void handleCopySummary()} type="button">
               {privacyMode ? "复制脱敏摘要" : "复制完整摘要"}
@@ -581,7 +709,7 @@ export default function App() {
         )}
       </header>
 
-      {/* 3 个清爽主 Tab */}
+      {/* 4 个清爽主 Tab */}
       <nav className="nav-tabs" onClick={() => setShowSettings(false)}>
         <button
           className={`nav-tab ${activeTab === "overview" ? "is-active" : ""}`}
@@ -596,6 +724,13 @@ export default function App() {
           type="button"
         >
           节点{history.length > 0 ? ` (${history.length})` : ""}
+        </button>
+        <button
+          className={`nav-tab ${activeTab === "tools" ? "is-active" : ""}`}
+          onClick={() => setActiveTab("tools")}
+          type="button"
+        >
+          工具
         </button>
         <button
           className={`nav-tab ${activeTab === "details" ? "is-active" : ""}`}
@@ -969,7 +1104,18 @@ export default function App() {
           </div>
         )}
 
-        {/* ==================== TAB 3: 详情（完整原始指标与极客排查） ==================== */}
+        {/* ==================== TAB 3: 工具（按需深度诊断） ==================== */}
+        {activeTab === "tools" && (
+          <ToolboxPanel
+            customProxy={customProxy}
+            snapshot={snapshot}
+            privacyMode={privacyMode}
+            maskIp={displayIp}
+            showToast={showToast}
+          />
+        )}
+
+        {/* ==================== TAB 4: 详情（完整原始指标与极客排查） ==================== */}
         {activeTab === "details" && (
           <div className="stack-col">
             {/* 代理与出口详情 */}

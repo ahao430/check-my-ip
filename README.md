@@ -1,119 +1,61 @@
-# Check My IP
+# Check My IP (Enhanced Fork)
 
-基于 **Tauri v2 + React + TypeScript + Rust** 构建的跨平台系统托盘 / 菜单栏 IP 检测小工具。点击托盘图标即可弹出轻量面板，一键查看局域网 IP、直连公网 IP、代理 / 全球出口 IP、代理状态检测及国家城市归属地，并内置固定签名自动更新功能。
+基于 [`ahao430/check-my-ip`](https://github.com/ahao430/check-my-ip) 二次开发的跨平台系统托盘 / 菜单栏网络诊断与节点体检工具（**Tauri v2 + React + TypeScript + Rust**）。
 
-## 功能特性
+保留轻量系统托盘体验的同时，重构为清爽的 **4-Tab 极简工作台**（`概览` / `节点` / `工具` / `详情`），补充 **后台网络哨兵、短板熔断纯净度评分、自动录榜与 Clash API 批量体检、AI/流媒体解锁检测、节点稳定性抖动测试、域名分流检测、WebRTC 泄漏检测、手动代理配置、托盘实时状态显示、自由拖动/缩放/桌面置顶与完整隐私打码**。
 
-- **系统托盘轻量面板**：常驻 macOS 菜单栏 / Windows & Linux 托盘（macOS 自动隐藏 Dock 图标并适配深浅色模板图标），左键点击切换弹窗，失焦自动收起，右键支持快捷刷新、检查更新与退出。
-- **双通道公网 IP 与归属地定位**：
-  - 直连通道（绕过系统代理）优先通过 `ipip.net`，失败自动回退至 `ipwho.is` / `ip.sb` / `ipinfo.io`。
-  - 代理 / 全球出口通道优先走检测到的系统代理，通过 `ipwho.is`（中文地区）/ `ip.sb` / `ipinfo.io` 获取国家国旗、省/州、城市、运营商/ASN 与时区。
-- **智能代理与 VPN / 代理工具检测**：
-  - 自动检测系统代理（macOS `scutil --proxy`、Windows 注册表、Linux `gsettings` 及环境变量 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`）。
-  - 自动识别运行中的代理 / VPN / 抓包工具（Clash Verge、Mihomo、ClashX、Surge、Stash、Shadowrocket、v2rayN/U/A、Xray、sing-box、NekoBox/NekoRay、Hiddify、Karing、Tailscale、WireGuard、Cloudflare WARP、Charles、Proxyman、mitmproxy、Whistle 等），并支持根据代理端口推断。
-  - 自动识别带有效 IPv4 地址的虚拟网卡（`utun`/`tun`/`wg`/`tailscale`/`clash`/`mihomo` 等）。
-  - 对比国内外出口 IP 是否一致，区分「直连网络」「系统代理已开启」「代理 / 分流生效 (TUN/VPN)」「系统代理连接异常」。
-- **公网 IPv6 与局域网 IPv6 检测**：
-  - 并发探测直连与代理/全球公网 IPv6（`api-ipv6.ip.sb` / `api6.ipify.org` / `v6.ident.me`），并在局域网卡片中突出展示本地 IPv6。
-- **IP 纯净度与风险画像**：
-  - 并发聚合 `IPPure`、`ProxyCheck`、`IPQuery` 多源评分，综合计算纯净度与风险分，标注住宅 / 商业 / 机房 / 移动网络、原生 / 广播 IP 及 VPN / Proxy / Tor 风险标记。
-- **代理节点质量测速与 Google 送中检测**：
-  - 并发探测 `Google`、`Cloudflare`、`YouTube`、`ChatGPT` 可达性与延迟，给出节点质量评级（极佳 / 良好 / 一般 / 较差）。
-  - 通过 `YouTube` 地区码（`INNERTUBE_CONTEXT_GL`）与 `Google` 首页区域域交叉校验出口国家，自动识别 **疑似已送中（海外节点被定位为 CN）** 与 **Google 定位漂移**。
-- **DNS 出口与泄漏检测**：
-  - 读取本机 DNS 配置并标注常见服务商（Clash Fake-IP、Tailscale MagicDNS、Cloudflare、Google、阿里 DNS、腾讯 DNSPod、内网 DNS 等）。
-  - 探测出口 DNS 解析器（`edns.ip-api.com`），当代理出口在海外而 DNS 由国内运营商解析时提示「疑似 DNS 泄漏」。
-- **局域网与活跃网卡列表**：展示主局域网 IPv4 / IPv6 及网卡名称，支持展开查看全部活跃网卡（IPv4 / IPv6 / TUN 标记）。
-- **一键复制**：点击任意 IP 或顶部复制按钮即可复制对应内容或完整检测摘要。
-- **内置原位自动更新**：集成 `tauri-plugin-updater` 与固定 Ed25519 签名，无需卸载重装，面板内直接展示更新进度并重启生效。
+## 核心功能
 
-## 下载与安装
+### 1. 概览（一屏 3 秒读完）
+- **Hero 健康结论卡**：直接给出当前出口状态（健康 / 轻度风险 / 高危 / 代理异常）、纯净度分值、出口 IP、归属地与场景建议。
+- **三源短板熔断纯净度评分**：聚合 `IPPure`（0.55）、`ProxyCheck`（0.30）、`IPQuery`（0.15），任一数据源风险峰值 ≥ 70 即触发高风险熔断，避免机房高 Bot 流量 IP 被均值稀释。
+- **Google 定位 & DNS 泄漏速览**：交叉校验出口国家、`YouTube` 地区码（`INNERTUBE_CONTEXT_GL`）与 `Google` 首页域，自动识别 **疑似送中** / 定位漂移与 DNS 泄漏。
+- **AI 与开发连通矩阵**：并发探测 `Google`、`GitHub`、`ChatGPT`、`Claude`、`YouTube`、`Cloudflare` 可达性与延迟。
+- **局域网与本地开发端口分享**：自动发现本机监听的开发服务端口（排除代理端口），绑定回环地址时提示需 `--host`，一键复制分享链接。
 
-前往 [GitHub Releases 最新版本](https://github.com/ahao430/check-my-ip/releases/latest) 下载对应平台安装包：
+### 2. 节点（自动录榜 + 批量体检）
+- **自动录榜**：通吃所有 VPN / 代理客户端（含闭源或带鉴权的客户端，如【我們所嚮往的】），切换节点后自动检测、按综合评分排序、支持行内备注重命名与持久化对比。
+- **Clash / Mihomo API 批量体检**：3 级自动发现控制器，两阶段去重 + 12h 缓存批量测延迟与出口纯净度，体检结束自动还原原节点。
 
-| 平台 | 架构 | 安装包 |
-| --- | --- | --- |
-| macOS | Apple Silicon (M 系列) | `*_aarch64.dmg` |
-| macOS | Intel | `*_x64.dmg` |
-| Windows | x64 | `*_x64-setup.exe` |
-| Linux | x64 | `*.AppImage` / `*.deb` |
+### 3. 工具（按需深度诊断）
+- **AI 与流媒体解锁检测**：并发检测 `ChatGPT`、`Claude`、`Gemini`、`Netflix`（区分仅自制剧 / 完整解锁）、`Disney+`、`YouTube Premium`、`TikTok` 解锁状态及地区码。
+- **节点稳定性测试**：连续 5 次采样，计算丢包率、延迟抖动（jitter）、最低/均值/最高延迟及柱状分布图。
+- **自定义域名分流测试**：对比指定域名的直连 vs 代理可达性与延迟，自动识别 TUN Fake-IP（`198.18.0.0/15`）。
+- **WebRTC 泄漏检测**：基于原生 `RTCPeerConnection` + STUN 探测是否暴露真实直连公网 IP。
 
-> **macOS 首次打开提示**：由于开源构建未进行 Apple Developer 公证，首次打开若提示“已损坏”或“无法验证开发者”，可执行：
->
-> ```bash
-> xattr -cr "/Applications/Check My IP.app"
-> ```
-
-## 固定签名与无缝升级机制
-
-为了让 GitHub Actions 打包的新版本都能被已安装的客户端正常校验并**原位升级（无需重装）**，项目维护以下固定配置：
-
-1. **固定应用标识**：`src-tauri/tauri.conf.json` 中的 `identifier` 固定为 `com.ahao430.checkmyip`。
-2. **固定更新公钥**：`plugins.updater.pubkey` 已写入项目专属 Ed25519 公钥。
-3. **固定更新私钥**：私钥仅保存于本地 `~/.tauri/check-my-ip-updater.key`（不入库、已加入 `.gitignore`），并配置为 GitHub Actions Secret：
-   - `TAURI_SIGNING_PRIVATE_KEY`：私钥内容（必填）
-   - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`：私钥密码（若生成时未设密码可留空）
-4. **统一更新源**：`https://github.com/ahao430/check-my-ip/releases/latest/download/latest.json`。
-
-## 自动升级版本号与多端打包
-
-项目提供统一的语义化版本升级脚本，会同步修改：
-
-- `package.json`
-- `src-tauri/tauri.conf.json`
-- `src-tauri/Cargo.toml`（仅 `[package]` 下的 `version`）
-- `src-tauri/Cargo.lock`（若存在）
-
-### 方式一：推送到 `main` 自动递增补丁版本并打包
-
-向 `main` 分支推送代码改动后，GitHub Actions（`.github/workflows/release.yml`）会自动：
-
-1. 递增 `patch` 版本号，提交 `chore(release): vX.Y.Z [skip ci]` 并打上标签 `vX.Y.Z`。
-2. 并行编译 **macOS (arm64 / x64)**、**Windows (x64 NSIS)**、**Linux (x64 AppImage / deb)**。
-3. 使用固定签名私钥生成更新包 `.sig` 与统一 `latest.json`。
-4. 四端全部成功后自动取消草稿并发布正式 Release。
-
-### 方式二：GitHub Actions 手动触发
-
-在仓库 **Actions → Release → Run workflow** 中可选择 `patch` / `minor` / `major` / `none` 触发多端发布。
-
-### 方式三：本地脚本发版
-
-```bash
-pnpm bump:patch      # 仅本地升级 patch 版本
-pnpm bump:minor      # 仅本地升级 minor 版本
-pnpm bump:major      # 仅本地升级 major 版本
-pnpm release patch   # 自动升级版本 + commit + tag + push 触发多端构建
-```
+### 4. 详情 & 系统级体验
+- **完整 GeoIP 回退链**：代理出口依次支持 `ipwho.is` → `ippure` → `ipquery` → `ipinfo.io`（`curl` UA 规避 406）→ `ip.sb` → `cloudflare trace` 兜底。
+- **后台网络哨兵**：轻量轮询监测出口变化，针对高危 IP、代理异常、DNS 泄漏、送中及 AI 403 触发系统原生通知与托盘状态角标。
+- **托盘实时状态**：macOS 菜单栏图标旁实时显示 `🇺🇸 210ms` / `⚠CN`（支持开关，隐私模式下仅显示 `🔒 210ms`）；Windows / Linux 同步更新抗锯齿圆点角标与悬浮提示。
+- **手动代理配置**：支持在设置中直接填写端口（如 `7890` / `6864`）或完整代理 URL（`socks5://...`），留空则自动识别系统代理。
+- **窗口交互与完整隐私打码**：支持自由拖动、边缘缩放、**桌面置顶常驻（置顶后失焦不自动收起）** 及一键重置位置；隐私打码同步遮罩 IP、地理位置、国旗、ISP/ASN、时区、DNS 地域、网卡名、本地 URL、工具箱探测结果与复制摘要。
 
 ## 本地开发与构建
 
 ### 环境要求
-
 - Node.js 22+ & pnpm 9+
 - Rust stable
 - Linux 额外依赖：`libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf`
 
 ### 常用命令
-
 ```bash
 # 安装依赖
 pnpm install
 
-# 启动开发模式（托盘应用）
+# 启动开发模式
 pnpm tauri dev
 
 # 前端类型检查与构建
 pnpm build
 
 # 运行 Rust 单元测试
-cargo test --manifest-path src-tauri/Cargo.toml
+cargo test --lib --manifest-path src-tauri/Cargo.toml
 
-# 使用固定签名私钥进行本地打包
-TAURI_SIGNING_PRIVATE_KEY="$(cat ~/.tauri/check-my-ip-updater.key)" \
-TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" \
-pnpm tauri build --bundles app,dmg
+# 构建 Release 可执行文件
+cargo build --release --bin check-my-ip --features tauri/custom-protocol --manifest-path src-tauri/Cargo.toml
 ```
+
+> 说明：本仓库 Fork 自 [`ahao430/check-my-ip`](https://github.com/ahao430/check-my-ip)，基础架构、GeoIP 回退链思路及工具箱部分探测方案参考并借鉴了上游 `v0.2.3 ~ v0.3.0`。如需启用自身仓库的自动更新签名，请替换 `src-tauri/tauri.conf.json` 中的 `identifier`、`plugins.updater.pubkey`、`endpoints` 并配置自有私钥 Secret。
 
 ## License
 

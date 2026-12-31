@@ -14,6 +14,122 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const REQUEST_TIMEOUT_SECS: u64 = 6;
 const BROWSER_USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const CURL_USER_AGENT: &str = "curl/8.7.1";
+
+static CUSTOM_PROXY: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+    std::sync::OnceLock::new();
+
+fn custom_proxy_lock() -> &'static std::sync::Mutex<Option<String>> {
+    CUSTOM_PROXY.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn custom_proxy_path<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<std::path::PathBuf> {
+    use tauri::Manager;
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|d| d.join("custom_proxy.txt"))
+}
+
+pub fn load_custom_proxy_from_disk<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let loaded = custom_proxy_path(app)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| {
+            let trimmed = s.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+    let mut guard = custom_proxy_lock().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = loaded;
+}
+
+pub fn current_custom_proxy() -> Option<String> {
+    custom_proxy_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub fn normalize_custom_proxy_input(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(port) = trimmed.parse::<u16>() {
+            if port > 0 {
+                return Some(format!("http://127.0.0.1:{}", port));
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("socks5://") {
+        return Some(format!("socks5h://{}", rest));
+    }
+    if trimmed.contains("://") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("http://{}", trimmed))
+    }
+}
+
+fn build_manual_proxy_info(url: String) -> SystemProxyInfo {
+    let is_socks = url.to_ascii_lowercase().starts_with("socks");
+    SystemProxyInfo {
+        enabled: true,
+        http_proxy: if is_socks { None } else { Some(url.clone()) },
+        https_proxy: if is_socks { None } else { Some(url.clone()) },
+        socks_proxy: if is_socks { Some(url.clone()) } else { None },
+        pac_url: None,
+        effective_url: Some(url),
+        source: Some("手动指定代理".to_string()),
+    }
+}
+
+pub(crate) fn resolve_effective_proxy(custom_proxy: Option<&str>) -> SystemProxyInfo {
+    let effective_raw = custom_proxy
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(current_custom_proxy);
+    match effective_raw
+        .as_deref()
+        .and_then(normalize_custom_proxy_input)
+    {
+        Some(url) => build_manual_proxy_info(url),
+        None => detect_system_proxy(),
+    }
+}
+
+#[tauri::command]
+pub fn get_custom_proxy() -> Option<String> {
+    current_custom_proxy()
+}
+
+#[tauri::command]
+pub fn set_custom_proxy(app: tauri::AppHandle, proxy: Option<String>) -> Result<Option<String>, String> {
+    let cleaned = proxy
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref raw) = cleaned {
+        let normalized = normalize_custom_proxy_input(raw)
+            .ok_or_else(|| format!("无效代理地址或端口: {}", raw))?;
+        let _ = reqwest::Proxy::all(&normalized)
+            .map_err(|e| format!("代理格式错误 {}: {}", normalized, e))?;
+    }
+    if let Some(path) = custom_proxy_path(&app) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, cleaned.as_deref().unwrap_or(""));
+    }
+    let mut guard = custom_proxy_lock().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = cleaned.clone();
+    Ok(cleaned)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NetworkInterfaceInfo {
@@ -84,6 +200,12 @@ pub struct IpSnapshot {
 }
 
 pub async fn collect_ip_snapshot() -> Result<IpSnapshot, String> {
+    collect_ip_snapshot_with_proxy(None).await
+}
+
+pub async fn collect_ip_snapshot_with_proxy(
+    custom_proxy: Option<&str>,
+) -> Result<IpSnapshot, String> {
     let checked_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -91,7 +213,7 @@ pub async fn collect_ip_snapshot() -> Result<IpSnapshot, String> {
 
     let (local_ipv4, local_ipv6, primary_interface, interfaces, tun_interfaces) =
         collect_local_network();
-    let system_proxy = detect_system_proxy();
+    let system_proxy = resolve_effective_proxy(custom_proxy);
     let detected_tools = detect_proxy_tools(&system_proxy);
     let dev_ports = collect_local_dev_ports(local_ipv4.as_deref(), &system_proxy, &detected_tools);
     let local_dns = collect_local_dns();
@@ -140,10 +262,14 @@ pub async fn collect_ip_snapshot() -> Result<IpSnapshot, String> {
         g_latency,
     );
 
-    let target_ip_for_purity = proxy_ip
-        .as_ref()
-        .or(direct_ip.as_ref())
-        .map(|g| g.ip.as_str());
+    let target_ip_for_purity = if system_proxy.enabled {
+        proxy_ip.as_ref().map(|g| g.ip.as_str())
+    } else {
+        proxy_ip
+            .as_ref()
+            .or(direct_ip.as_ref())
+            .map(|g| g.ip.as_str())
+    };
     let ip_purity = match target_ip_for_purity {
         Some(ip) => fetch_ip_purity(&global_client, ip).await,
         None => None,
@@ -189,8 +315,11 @@ pub async fn collect_ip_snapshot() -> Result<IpSnapshot, String> {
 }
 
 #[tauri::command]
-pub async fn get_ip_info(app: tauri::AppHandle) -> Result<IpSnapshot, String> {
-    let snap = collect_ip_snapshot().await?;
+pub async fn get_ip_info(
+    app: tauri::AppHandle,
+    custom_proxy: Option<String>,
+) -> Result<IpSnapshot, String> {
+    let snap = collect_ip_snapshot_with_proxy(custom_proxy.as_deref()).await?;
     crate::sentinel::on_manual_snapshot(&app, &snap);
     Ok(snap)
 }
@@ -809,6 +938,107 @@ pub fn parse_ipinfo_json(val: &Value, latency_ms: u64) -> Result<GeoIpInfo, Stri
     })
 }
 
+pub fn parse_ippure_geo_json(val: &Value, latency_ms: u64) -> Result<GeoIpInfo, String> {
+    let ip = non_empty_str(val.get("ip").and_then(|v| v.as_str()))
+        .ok_or_else(|| "ippure 缺少 IP".to_string())?;
+    let country = non_empty_str(val.get("country").and_then(|v| v.as_str()));
+    let country_code = non_empty_str(val.get("countryCode").and_then(|v| v.as_str()));
+    let flag = country_code
+        .as_deref()
+        .map(country_code_to_flag)
+        .unwrap_or_else(|| "🌐".to_string());
+    let region = non_empty_str(val.get("region").and_then(|v| v.as_str()));
+    let city = non_empty_str(val.get("city").and_then(|v| v.as_str()));
+    let org = non_empty_str(val.get("asOrganization").and_then(|v| v.as_str()));
+    let asn = match val.get("asn") {
+        Some(Value::Number(n)) => Some(format!("AS{}", n)),
+        Some(Value::String(s)) => non_empty_str(Some(s)),
+        _ => None,
+    };
+    let timezone = non_empty_str(val.get("timezone").and_then(|v| v.as_str()));
+
+    Ok(GeoIpInfo {
+        ip,
+        country,
+        country_code,
+        flag,
+        region,
+        city,
+        isp: org.clone(),
+        org,
+        asn,
+        timezone,
+        source: "ippure".to_string(),
+        latency_ms,
+    })
+}
+
+pub fn parse_ipquery_geo_json(val: &Value, latency_ms: u64) -> Result<GeoIpInfo, String> {
+    let ip = non_empty_str(val.get("ip").and_then(|v| v.as_str()))
+        .ok_or_else(|| "ipquery 缺少 IP".to_string())?;
+    let loc = val.get("location");
+    let isp_obj = val.get("isp");
+    let country = loc.and_then(|l| non_empty_str(l.get("country").and_then(|v| v.as_str())));
+    let country_code =
+        loc.and_then(|l| non_empty_str(l.get("country_code").and_then(|v| v.as_str())));
+    let flag = country_code
+        .as_deref()
+        .map(country_code_to_flag)
+        .unwrap_or_else(|| "🌐".to_string());
+    let region = loc.and_then(|l| non_empty_str(l.get("state").and_then(|v| v.as_str())));
+    let city = loc.and_then(|l| non_empty_str(l.get("city").and_then(|v| v.as_str())));
+    let timezone = loc.and_then(|l| non_empty_str(l.get("timezone").and_then(|v| v.as_str())));
+    let isp = isp_obj.and_then(|i| non_empty_str(i.get("isp").and_then(|v| v.as_str())));
+    let org = isp_obj.and_then(|i| non_empty_str(i.get("org").and_then(|v| v.as_str())));
+    let asn = isp_obj.and_then(|i| non_empty_str(i.get("asn").and_then(|v| v.as_str())));
+
+    Ok(GeoIpInfo {
+        ip,
+        country,
+        country_code,
+        flag,
+        region,
+        city,
+        isp,
+        org,
+        asn,
+        timezone,
+        source: "ipquery".to_string(),
+        latency_ms,
+    })
+}
+
+pub fn parse_cloudflare_trace(text: &str, latency_ms: u64) -> Result<GeoIpInfo, String> {
+    let mut ip: Option<String> = None;
+    let mut loc: Option<String> = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("ip=") {
+            ip = non_empty_str(Some(v));
+        } else if let Some(v) = line.strip_prefix("loc=") {
+            loc = non_empty_str(Some(v));
+        }
+    }
+    let ip = ip.ok_or_else(|| "cloudflare trace 缺少 IP".to_string())?;
+    let flag = loc
+        .as_deref()
+        .map(country_code_to_flag)
+        .unwrap_or_else(|| "🌐".to_string());
+    Ok(GeoIpInfo {
+        ip,
+        country: loc.clone(),
+        country_code: loc,
+        flag,
+        region: None,
+        city: None,
+        isp: None,
+        org: None,
+        asn: None,
+        timezone: None,
+        source: "cloudflare".to_string(),
+        latency_ms,
+    })
+}
+
 pub(crate) fn build_direct_client() -> Result<Client, String> {
     Client::builder()
         .no_proxy()
@@ -833,10 +1063,17 @@ pub(crate) fn build_proxy_client(proxy_url: Option<&str>) -> Result<Client, Stri
         .map_err(|e| format!("创建代理客户端失败: {}", e))
 }
 
-async fn fetch_json(client: &Client, url: &str) -> Result<(Value, u64), String> {
+async fn fetch_json_with_ua(
+    client: &Client,
+    url: &str,
+    user_agent: Option<&str>,
+) -> Result<(Value, u64), String> {
     let start = Instant::now();
-    let resp = client
-        .get(url)
+    let mut req = client.get(url);
+    if let Some(ua) = user_agent {
+        req = req.header(reqwest::header::USER_AGENT, ua);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("{} 请求失败: {}", url, e))?;
@@ -850,10 +1087,36 @@ async fn fetch_json(client: &Client, url: &str) -> Result<(Value, u64), String> 
     Ok((val, start.elapsed().as_millis() as u64))
 }
 
-async fn fetch_from_chain(client: &Client, chain: &[(&str, fn(&Value, u64) -> Result<GeoIpInfo, String>)]) -> Result<GeoIpInfo, String> {
+async fn fetch_cloudflare_trace(client: &Client) -> Result<GeoIpInfo, String> {
+    let start = Instant::now();
+    let resp = client
+        .get("https://www.cloudflare.com/cdn-cgi/trace")
+        .send()
+        .await
+        .map_err(|e| format!("cloudflare trace 请求失败: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("cloudflare trace HTTP {}", resp.status()));
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("cloudflare trace 读取失败: {}", e))?;
+    parse_cloudflare_trace(&text, start.elapsed().as_millis() as u64)
+}
+
+type GeoJsonChainEntry = (
+    &'static str,
+    fn(&Value, u64) -> Result<GeoIpInfo, String>,
+    Option<&'static str>,
+);
+
+async fn fetch_from_chain(
+    client: &Client,
+    chain: &[GeoJsonChainEntry],
+) -> Result<GeoIpInfo, String> {
     let mut errors = Vec::new();
-    for (url, parser) in chain {
-        match fetch_json(client, url).await {
+    for (url, parser, ua) in chain {
+        match fetch_json_with_ua(client, url, *ua).await {
             Ok((val, latency)) => match parser(&val, latency) {
                 Ok(info) => return Ok(info),
                 Err(e) => errors.push(e),
@@ -861,24 +1124,41 @@ async fn fetch_from_chain(client: &Client, chain: &[(&str, fn(&Value, u64) -> Re
             Err(e) => errors.push(e),
         }
     }
+    if let Ok(info) = fetch_cloudflare_trace(client).await {
+        return Ok(info);
+    }
     Err(errors.join(" | "))
 }
 
 async fn fetch_direct_ip_with_client(client: &Client) -> Result<GeoIpInfo, String> {
-    let chain: &[(&str, fn(&Value, u64) -> Result<GeoIpInfo, String>)] = &[
-        ("https://myip.ipip.net/json", parse_ipip_net_json),
-        ("https://ipwho.is/?lang=zh-CN", parse_ipwho_json),
-        ("https://api.ip.sb/geoip", parse_ipsb_json),
-        ("https://ipinfo.io/json", parse_ipinfo_json),
+    let chain: &[GeoJsonChainEntry] = &[
+        ("https://myip.ipip.net/json", parse_ipip_net_json, None),
+        ("https://ipwho.is/?lang=zh-CN", parse_ipwho_json, None),
+        ("https://api.ip.sb/geoip", parse_ipsb_json, None),
+        (
+            "https://ipinfo.io/json",
+            parse_ipinfo_json,
+            Some(CURL_USER_AGENT),
+        ),
     ];
     fetch_from_chain(client, chain).await
 }
 
 async fn fetch_proxy_ip_with_client(client: &Client) -> Result<GeoIpInfo, String> {
-    let chain: &[(&str, fn(&Value, u64) -> Result<GeoIpInfo, String>)] = &[
-        ("https://ipwho.is/?lang=zh-CN", parse_ipwho_json),
-        ("https://api.ip.sb/geoip", parse_ipsb_json),
-        ("https://ipinfo.io/json", parse_ipinfo_json),
+    let chain: &[GeoJsonChainEntry] = &[
+        ("https://ipwho.is/?lang=zh-CN", parse_ipwho_json, None),
+        ("https://my.ippure.com/v1/info", parse_ippure_geo_json, None),
+        (
+            "https://api.ipquery.io/?format=json",
+            parse_ipquery_geo_json,
+            None,
+        ),
+        (
+            "https://ipinfo.io/json",
+            parse_ipinfo_json,
+            Some(CURL_USER_AGENT),
+        ),
+        ("https://api.ip.sb/geoip", parse_ipsb_json, None),
     ];
     fetch_from_chain(client, chain).await
 }
@@ -902,10 +1182,15 @@ pub fn classify_proxy(
             .or_else(|| system_proxy.pac_url.clone())
             .unwrap_or_else(|| "未知地址".to_string());
         let src = system_proxy.source.as_deref().unwrap_or("系统代理");
+        let is_manual = src == "手动指定代理";
         if proxy_ip.is_some() {
             return ProxyDetectionResult {
                 status: "system_proxy".to_string(),
-                label: "系统代理已开启".to_string(),
+                label: if is_manual {
+                    "手动代理已启用".to_string()
+                } else {
+                    "系统代理已开启".to_string()
+                },
                 detail: format!("{} · {}", src, endpoint),
                 system_proxy: system_proxy.clone(),
                 tun_interfaces: tun_interfaces.to_vec(),
@@ -915,7 +1200,11 @@ pub fn classify_proxy(
         let err_hint = proxy_error.unwrap_or("无法通过代理连接外网接口");
         return ProxyDetectionResult {
             status: "system_proxy_error".to_string(),
-            label: "系统代理连接异常".to_string(),
+            label: if is_manual {
+                "手动代理连接异常".to_string()
+            } else {
+                "系统代理连接异常".to_string()
+            },
             detail: format!("{} ({}) · {}", src, endpoint, err_hint),
             system_proxy: system_proxy.clone(),
             tun_interfaces: tun_interfaces.to_vec(),
@@ -1109,5 +1398,68 @@ mod tests {
 
         let res_err = classify_proxy(&on, &[], Some(&direct_geo), None, Some("timeout"));
         assert_eq!(res_err.status, "system_proxy_error");
+    }
+
+    #[test]
+    fn test_normalize_custom_proxy_input() {
+        assert_eq!(normalize_custom_proxy_input(""), None);
+        assert_eq!(normalize_custom_proxy_input("   "), None);
+        assert_eq!(
+            normalize_custom_proxy_input("7890"),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+        assert_eq!(
+            normalize_custom_proxy_input("127.0.0.1:6864"),
+            Some("http://127.0.0.1:6864".to_string())
+        );
+        assert_eq!(
+            normalize_custom_proxy_input("socks5://127.0.0.1:10808"),
+            Some("socks5h://127.0.0.1:10808".to_string())
+        );
+        assert_eq!(
+            normalize_custom_proxy_input("http://127.0.0.1:6152"),
+            Some("http://127.0.0.1:6152".to_string())
+        );
+    }
+
+    #[test]
+    fn test_parse_ippure_ipquery_and_cloudflare_trace() {
+        let ippure = json!({
+            "ip": "104.238.220.195",
+            "asn": 23470,
+            "asOrganization": "ReliableSite.Net LLC",
+            "country": "United States",
+            "countryCode": "US",
+            "city": "Los Angeles",
+            "timezone": "America/Los_Angeles"
+        });
+        let g1 = parse_ippure_geo_json(&ippure, 120).unwrap();
+        assert_eq!(g1.ip, "104.238.220.195");
+        assert_eq!(g1.country_code.as_deref(), Some("US"));
+        assert_eq!(g1.flag, "🇺🇸");
+        assert_eq!(g1.asn.as_deref(), Some("AS23470"));
+        assert_eq!(g1.source, "ippure");
+
+        let ipquery = json!({
+            "ip": "129.227.75.121",
+            "isp": { "asn": "AS21859", "org": "Zenlayer Inc", "isp": "Zenlayer Inc" },
+            "location": {
+                "country": "Singapore",
+                "country_code": "SG",
+                "state": "Central Singapore",
+                "city": "Singapore",
+                "timezone": "Asia/Singapore"
+            }
+        });
+        let g2 = parse_ipquery_geo_json(&ipquery, 95).unwrap();
+        assert_eq!(g2.country_code.as_deref(), Some("SG"));
+        assert_eq!(g2.city.as_deref(), Some("Singapore"));
+        assert_eq!(g2.source, "ipquery");
+
+        let trace = "fl=1164f29\nh=www.cloudflare.com\nip=104.238.220.195\nloc=US\n";
+        let g3 = parse_cloudflare_trace(trace, 80).unwrap();
+        assert_eq!(g3.ip, "104.238.220.195");
+        assert_eq!(g3.country_code.as_deref(), Some("US"));
+        assert_eq!(g3.source, "cloudflare");
     }
 }

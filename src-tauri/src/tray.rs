@@ -72,6 +72,29 @@ pub fn reset_window_position(app: AppHandle) {
     }
 }
 
+#[tauri::command]
+pub fn set_tray_status(
+    app: AppHandle,
+    title: Option<String>,
+    tooltip: Option<String>,
+) -> Result<(), String> {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return Ok(());
+    };
+    if let Some(tip) = tooltip {
+        let _ = tray.set_tooltip(Some(tip));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = tray.set_title(title.as_deref());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = title;
+    }
+    Ok(())
+}
+
 pub fn show_popover<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         // When pinned to desktop, preserve the user's custom dragged position and size
