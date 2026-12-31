@@ -245,6 +245,36 @@ export interface BatchCheckReport {
   items: BatchNodeResult[];
 }
 
+export interface NodeHistoryEntry {
+  ip: string;
+  label: string | null;
+  country: string | null;
+  country_code: string | null;
+  region: string | null;
+  city: string | null;
+  flag: string;
+  asn_org: string | null;
+  purity_score: number | null;
+  risk_score: number | null;
+  peak_risk_score: number | null;
+  level: "pure" | "good" | "moderate" | "risky" | string | null;
+  level_label: string | null;
+  ai_risk_level: "safe" | "caution" | "high" | string | null;
+  usage_verdict: string | null;
+  ip_type: string | null;
+  is_native: boolean | null;
+  is_residential: boolean | null;
+  avg_latency_ms: number | null;
+  chatgpt_ok: boolean | null;
+  claude_ok: boolean | null;
+  google_region_status: string;
+  dns_leak_status: string;
+  recommend_score: number;
+  first_seen_ms: number;
+  last_seen_ms: number;
+  seen_count: number;
+}
+
 export type UpdateState =
   | { phase: "idle" }
   | { phase: "checking" }

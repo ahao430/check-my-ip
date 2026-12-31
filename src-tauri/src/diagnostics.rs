@@ -154,8 +154,8 @@ fn match_tool_rule(base: &str) -> Option<(&'static str, &'static str, Option<&'s
             Some(("Mihomo Party", "proxy", Some("Mihomo")))
         }
         "flclash" | "flclashcore" => Some(("FlClash", "proxy", Some("Mihomo"))),
-        "atlascore" | "atlascore_amd64" | "atlascore_arm64" => {
-            Some(("Atlas", "proxy", Some("Mihomo")))
+        "atlascore" | "atlascore_amd64" | "atlascore_arm64" | "wmsxwda" => {
+            Some(("我們所嚮往的", "proxy", Some("Atlas / Mihomo")))
         }
         "mihomo" | "clash-meta" => Some(("Mihomo", "proxy", Some("Mihomo"))),
         "clash" | "clash-win64" | "clash for windows" => Some(("Clash", "proxy", None)),

@@ -1,5 +1,6 @@
 mod batch_check;
 mod diagnostics;
+mod history;
 mod ip;
 mod sentinel;
 mod tray;
@@ -16,14 +17,22 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
+            history::load_node_history_from_disk(app.handle());
             tray::setup_tray(app)?;
             sentinel::spawn_sentinel(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             ip::get_ip_info,
+            tray::get_window_pinned,
+            tray::set_window_pinned,
+            tray::reset_window_position,
             sentinel::get_sentinel_status,
             sentinel::update_sentinel_config,
+            history::get_node_history,
+            history::clear_node_history,
+            history::remove_node_history_item,
+            history::rename_node_history_item,
             batch_check::discover_proxy_controller,
             batch_check::run_batch_node_check,
             batch_check::cancel_batch_node_check,

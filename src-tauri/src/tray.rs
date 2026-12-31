@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -9,9 +11,73 @@ use tauri_plugin_positioner::{Position, WindowExt};
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const TRAY_ID: &str = "main-tray";
 
+static WINDOW_PINNED: AtomicBool = AtomicBool::new(false);
+
+fn ui_state_path<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|d| d.join("window_pinned.txt"))
+}
+
+pub fn load_pinned_state<R: Runtime>(app: &AppHandle<R>) -> bool {
+    let pinned = ui_state_path(app)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false);
+    WINDOW_PINNED.store(pinned, Ordering::Relaxed);
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = window.set_always_on_top(pinned);
+    }
+    pinned
+}
+
+pub fn is_window_pinned() -> bool {
+    WINDOW_PINNED.load(Ordering::Relaxed)
+}
+
+#[tauri::command]
+pub fn get_window_pinned() -> bool {
+    is_window_pinned()
+}
+
+#[tauri::command]
+pub fn set_window_pinned(app: AppHandle, pinned: bool) -> bool {
+    WINDOW_PINNED.store(pinned, Ordering::Relaxed);
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = window.set_always_on_top(pinned);
+        if pinned {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+    }
+    if let Some(path) = ui_state_path(&app) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, if pinned { "1" } else { "0" });
+    }
+    let _ = app.emit("window-pinned-changed", pinned);
+    pinned
+}
+
+#[tauri::command]
+pub fn reset_window_position(app: AppHandle) {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = window.set_size(tauri::LogicalSize::new(412.0, 640.0));
+        let _ = window.move_window(Position::TrayCenter);
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
 pub fn show_popover<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        let _ = window.move_window(Position::TrayCenter);
+        // When pinned to desktop, preserve the user's custom dragged position and size
+        if !is_window_pinned() {
+            let _ = window.move_window(Position::TrayCenter);
+        }
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -23,8 +89,13 @@ pub fn toggle_popover<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let is_visible = window.is_visible().unwrap_or(false);
         let is_focused = window.is_focused().unwrap_or(false);
-        if is_visible && is_focused {
-            let _ = window.hide();
+        if is_visible && (is_focused || is_window_pinned()) {
+            if is_window_pinned() {
+                let _ = window.set_focus();
+                let _ = app.emit("tray-opened", ());
+            } else {
+                let _ = window.hide();
+            }
         } else {
             show_popover(app);
         }
@@ -62,7 +133,6 @@ pub fn render_badged_rgba(base_rgba: &[u8], width: u32, height: u32, color: [u8;
             let outer_cov = (outer_r + 0.5 - dist).clamp(0.0, 1.0);
             let inner_cov = (inner_r + 0.5 - dist).clamp(0.0, 1.0);
 
-            // Blend ring white [255,255,255] with inner dot color [r,g,b]
             let src_r = (255.0 * (1.0 - inner_cov) + (color[0] as f32) * inner_cov).round();
             let src_g = (255.0 * (1.0 - inner_cov) + (color[1] as f32) * inner_cov).round();
             let src_b = (255.0 * (1.0 - inner_cov) + (color[2] as f32) * inner_cov).round();
@@ -113,9 +183,9 @@ pub fn update_tray_indicator<R: Runtime>(app: &AppHandle<R>, health: &str, toolt
     {
         let base = tauri::include_image!("icons/tray-icon.png");
         let dot_color = match health {
-            "healthy" => Some([16, 185, 129]), // Emerald green
-            "warn" => Some([245, 158, 11]),    // Amber
-            "danger" => Some([239, 68, 68]),   // Red
+            "healthy" => Some([16, 185, 129]),
+            "warn" => Some([245, 158, 11]),
+            "danger" => Some([239, 68, 68]),
             _ => None,
         };
         if let Some(rgb) = dot_color {
@@ -130,8 +200,9 @@ pub fn update_tray_indicator<R: Runtime>(app: &AppHandle<R>, health: &str, toolt
 
 pub fn setup_tray<R: Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
     let toggle_item = MenuItem::with_id(app, "toggle", "显示 / 隐藏面板", true, None::<&str>)?;
+    let pin_item = MenuItem::with_id(app, "toggle_pin", "切换桌面置顶常驻", true, None::<&str>)?;
     let refresh_item = MenuItem::with_id(app, "refresh", "立即刷新 IP", true, None::<&str>)?;
-    let batch_item = MenuItem::with_id(app, "batch_check", "节点批量体检", true, None::<&str>)?;
+    let batch_item = MenuItem::with_id(app, "batch_check", "节点对比与体检", true, None::<&str>)?;
     let update_item = MenuItem::with_id(app, "check_update", "检查更新", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "退出 Check My IP", true, None::<&str>)?;
@@ -140,6 +211,7 @@ pub fn setup_tray<R: Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
         app,
         &[
             &toggle_item,
+            &pin_item,
             &refresh_item,
             &batch_item,
             &update_item,
@@ -165,13 +237,31 @@ pub fn setup_tray<R: Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "toggle" => toggle_popover(app),
+            "toggle_pin" => {
+                let next = !is_window_pinned();
+                WINDOW_PINNED.store(next, Ordering::Relaxed);
+                if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                    let _ = window.set_always_on_top(next);
+                    if next {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                }
+                if let Some(path) = ui_state_path(app) {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(path, if next { "1" } else { "0" });
+                }
+                let _ = app.emit("window-pinned-changed", next);
+            }
             "refresh" => {
                 show_popover(app);
                 let _ = app.emit("refresh-ip", ());
             }
             "batch_check" => {
                 show_popover(app);
-                let _ = app.emit("open-batch-check", ());
+                let _ = app.emit("open-nodes-tab", ());
             }
             "check_update" => {
                 show_popover(app);
@@ -196,11 +286,16 @@ pub fn setup_tray<R: Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
 
     builder.build(app)?;
 
+    let _ = load_pinned_state(app.handle());
+
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let win_handle = window.clone();
         window.on_window_event(move |event| {
             if let WindowEvent::Focused(false) = event {
-                let _ = win_handle.hide();
+                // Keep window open when pinned to desktop so users can switch VPN nodes side-by-side
+                if !is_window_pinned() {
+                    let _ = win_handle.hide();
+                }
             }
         });
     }
@@ -219,9 +314,7 @@ mod tests {
         let base = vec![0u8; (w * h * 4) as usize];
         let out = render_badged_rgba(&base, w, h, [239, 68, 68]);
         assert_eq!(out.len(), base.len());
-        // Top-left pixel remains untouched transparent
         assert_eq!(&out[0..4], &[0, 0, 0, 0]);
-        // Bottom-right dot center area becomes opaque red
         let cx = 25usize;
         let cy = 25usize;
         let idx = (cy * (w as usize) + cx) * 4;

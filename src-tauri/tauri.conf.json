@@ -17,11 +17,13 @@
       {
         "label": "main",
         "title": "Check My IP",
-        "width": 388,
-        "height": 620,
-        "resizable": false,
+        "width": 412,
+        "height": 640,
+        "minWidth": 348,
+        "minHeight": 460,
+        "resizable": true,
         "decorations": false,
-        "alwaysOnTop": true,
+        "alwaysOnTop": false,
         "skipTaskbar": true,
         "visible": false,
         "shadow": true

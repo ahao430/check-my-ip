@@ -376,6 +376,7 @@ pub fn apply_snapshot_to_sentinel(app: &AppHandle, snap: &IpSnapshot, allow_os_n
     };
 
     update_tray_indicator(app, &tray_health, &tooltip);
+    crate::history::record_snapshot_to_history(app, snap);
     let _ = app.emit("sentinel-status-updated", &status_payload);
 
     // Send at most the primary alert notification per switch to avoid toast stacking
