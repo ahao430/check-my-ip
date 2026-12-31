@@ -81,7 +81,7 @@ pnpm release patch   # 自动升级版本 + commit + tag + push 触发多端构�
 
 - Node.js 22+ & pnpm 9+
 - Rust stable
-- Linux 额外依赖：`libwebkit2gtk-4.1-dev libappindicator3-dev libayatana-appindicator3-dev librsvg2-dev patchelf`
+- Linux 额外依赖：`libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf`
 
 ### 常用命令
 
