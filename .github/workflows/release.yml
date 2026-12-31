@@ -29,10 +29,13 @@ concurrency:
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       should_release: ${{ steps.prep.outputs.should_release }}
       tag_name: ${{ steps.prep.outputs.tag_name }}
       version: ${{ steps.prep.outputs.version }}
+      release_id: ${{ steps.draft.outputs.release_id }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -111,9 +114,36 @@ jobs:
           echo "tag_name=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
+      - name: Create or reuse draft release
+        id: draft
+        if: steps.prep.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.prep.outputs.tag_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          RELEASE_ID="$(gh api "repos/${REPO}/releases?per_page=30" --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)"
+          if [[ -z "$RELEASE_ID" ]]; then
+            BODY=$(printf "## Check My IP %s\n\n- 跨平台系统托盘小工具（macOS Apple Silicon / Intel、Windows x64、Linux x64）\n- 内置固定签名自动更新：已安装旧版本可直接通过「检查更新」原位升级\n" "$TAG")
+            RELEASE_ID="$(gh api -X POST "repos/${REPO}/releases" \
+              -f tag_name="$TAG" \
+              -f name="Check My IP ${TAG}" \
+              -f body="$BODY" \
+              -F draft=true \
+              -F prerelease=false \
+              --jq '.id')"
+            echo "Created draft release ${RELEASE_ID} for ${TAG}."
+          else
+            echo "Reusing existing release ${RELEASE_ID} for ${TAG}."
+          fi
+          echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
+
   build:
     needs: [prepare]
     if: needs.prepare.outputs.should_release == 'true'
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -178,38 +208,39 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
+          releaseId: ${{ needs.prepare.outputs.release_id }}
           tagName: ${{ needs.prepare.outputs.tag_name }}
-          releaseName: "Check My IP ${{ needs.prepare.outputs.tag_name }}"
-          releaseBody: |
-            ## Check My IP ${{ needs.prepare.outputs.tag_name }}
-
-            - 跨平台系统托盘小工具（macOS Apple Silicon / Intel、Windows x64、Linux x64）
-            - 内置固定签名自动更新：已安装旧版本可直接通过「检查更新」原位升级
-          releaseDraft: true
-          prerelease: false
           uploadUpdaterJson: true
+          updaterJsonPreferNsis: true
+          retryAttempts: 3
           args: ${{ matrix.args }}
 
   publish:
     needs: [prepare, build]
     if: needs.prepare.outputs.should_release == 'true'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag_name }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          RELEASE_ID="$(gh api "repos/${REPO}/releases?per_page=30" --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1)"
-          if [[ -z "$RELEASE_ID" ]]; then
+          RID="${RELEASE_ID}"
+          if [[ -z "$RID" ]]; then
+            RID="$(gh api "repos/${REPO}/releases?per_page=30" --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1)"
+          fi
+          if [[ -z "$RID" ]]; then
             echo "Release for tag ${TAG} not found."
             exit 1
           fi
           for attempt in 1 2 3 4 5; do
-            if gh api -X PATCH "repos/${REPO}/releases/${RELEASE_ID}" -F draft=false --jq '{id, tag_name, draft, html_url}'; then
-              echo "Successfully published ${TAG} (release ${RELEASE_ID})."
+            if gh api -X PATCH "repos/${REPO}/releases/${RID}" -F draft=false --jq '{id, tag_name, draft, html_url}'; then
+              echo "Successfully published ${TAG} (release ${RID})."
               exit 0
             fi
             echo "Publish attempt ${attempt}/5 failed; retrying in 5s..."
