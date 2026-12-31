@@ -20,13 +20,13 @@ import type {
   GeoIpInfo,
   IpProgressPayload,
   IpSnapshot,
+  LightStatusSnapshot,
   NodeHistoryItem,
   UpdateState,
 } from "./types";
 import "./App.css";
 
 const STALE_AFTER_MS = 30_000;
-const BG_POLL_MS = 60_000;
 const GITHUB_REPO_URL = "https://github.com/ahao430/check-my-ip";
 const CUSTOM_PROXY_STORAGE_KEY = "check-my-ip.custom-proxy";
 const SETTINGS_STORAGE_KEY = "check-my-ip.settings";
@@ -37,6 +37,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   showTrayTitle: true,
   notifyOnChange: false,
   hotkey: "CommandOrControl+Shift+I",
+  bgPollIntervalSec: 300,
 };
 
 function loadJson<T>(key: string, fallback: T): T {
@@ -236,7 +237,13 @@ export default function App() {
       });
     }
 
-    const key = `${snap.proxy_detection.status}|${snap.proxy_ip?.ip ?? snap.direct_ip?.ip ?? ""}`;
+    const normStatus =
+      snap.proxy_detection.status === "system_proxy_error"
+        ? "proxy_error"
+        : snap.proxy_detection.status === "direct"
+        ? "direct"
+        : "proxy";
+    const key = `${normStatus}|${snap.proxy_ip?.ip ?? snap.direct_ip?.ip ?? ""}`;
     const prevKey = lastExitKeyRef.current;
     lastExitKeyRef.current = key;
 
@@ -253,6 +260,62 @@ export default function App() {
           sendNotification({ title: "Check My IP · 网络变更", body });
         })
         .catch(() => {});
+    }
+  }, []);
+
+  const runLightBackgroundCheck = useCallback(async () => {
+    try {
+      const res = await invoke<LightStatusSnapshot>("check_tray_light", {
+        customProxy: customProxyRef.current.trim() || null,
+      });
+
+      const title =
+        res.status === "proxy_error"
+          ? "⚠ 异常"
+          : res.ip
+          ? res.latency_ms !== null
+            ? `${res.flag} ${res.latency_ms}ms`
+            : `${res.flag} ${res.status === "proxy" ? "代理" : "直连"}`
+          : `${res.flag}`;
+      const tooltip =
+        res.status === "proxy_error"
+          ? `Check My IP · ${res.detail}`
+          : res.ip
+          ? `Check My IP · ${res.ip}${res.country ? ` (${res.country})` : ""}${
+              res.latency_ms !== null ? ` · ${res.latency_ms}ms` : ""
+            }`
+          : `Check My IP · ${res.detail}`;
+
+      void invoke("set_tray_status", {
+        title: settingsRef.current.showTrayTitle ? title : null,
+        tooltip,
+      }).catch(() => {});
+
+      const key = `${res.status}|${res.ip ?? ""}`;
+      const prevKey = lastExitKeyRef.current;
+      if (prevKey && prevKey !== key) {
+        // Exit changed: force full refresh next time user opens popover.
+        lastCheckedRef.current = 0;
+        if (settingsRef.current.notifyOnChange) {
+          void isPermissionGranted()
+            .then((granted) => {
+              if (!granted) return;
+              const body =
+                res.status === "proxy_error"
+                  ? `代理连接异常：${res.detail}`
+                  : res.ip
+                  ? `当前出口：${res.flag} ${res.ip}${
+                      res.country ? ` (${res.country})` : ""
+                    }`
+                  : `状态变更：${res.detail}`;
+              sendNotification({ title: "Check My IP · 网络变更", body });
+            })
+            .catch(() => {});
+        }
+      }
+      lastExitKeyRef.current = key;
+    } catch {
+      // keep background poll silent on unexpected errors
     }
   }, []);
 
@@ -487,12 +550,6 @@ export default function App() {
       void checkForUpdate(false);
     }, 3000);
 
-    const bgTimer = window.setInterval(() => {
-      if (settingsRef.current.notifyOnChange || settingsRef.current.showTrayTitle) {
-        void refreshIp();
-      }
-    }, BG_POLL_MS);
-
     const unlisteners: Array<() => void> = [];
     void Promise.all([
       listen<IpProgressPayload>("ip-snapshot-update", (event) => {
@@ -524,13 +581,32 @@ export default function App() {
 
     return () => {
       window.clearTimeout(updateTimer);
-      window.clearInterval(bgTimer);
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
       unlisteners.forEach((fn) => fn());
     };
   }, [refreshIp, checkForUpdate, syncTrayStatus, recordHistoryAndNotify]);
+
+  useEffect(() => {
+    if (
+      settings.bgPollIntervalSec <= 0 ||
+      (!settings.showTrayTitle && !settings.notifyOnChange)
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void runLightBackgroundCheck();
+    }, settings.bgPollIntervalSec * 1000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [
+    settings.bgPollIntervalSec,
+    settings.showTrayTitle,
+    settings.notifyOnChange,
+    runLightBackgroundCheck,
+  ]);
 
   const proxyStatus = snapshot?.proxy_detection.status ?? "direct";
   const sameExit =

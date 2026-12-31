@@ -40,6 +40,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             ip::get_ip_info,
             ip::refresh_ip_stream,
+            ip::check_tray_light,
             tray::set_tray_status,
             toolbox::check_media_unlock,
             toolbox::measure_node_stability,

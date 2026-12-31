@@ -211,10 +211,21 @@ export interface NodeHistoryItem {
   checked_at_ms: number;
 }
 
+export interface LightStatusSnapshot {
+  checked_at_ms: number;
+  status: "proxy" | "direct" | "proxy_error" | string;
+  ip: string | null;
+  flag: string;
+  country: string | null;
+  latency_ms: number | null;
+  detail: string;
+}
+
 export interface AppSettings {
   showTrayTitle: boolean;
   notifyOnChange: boolean;
   hotkey: "CommandOrControl+Shift+I" | "Alt+Shift+I" | "none";
+  bgPollIntervalSec: 0 | 60 | 300 | 900;
 }
 
 export type UpdateState =

@@ -372,6 +372,115 @@ pub async fn refresh_ip_stream(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct LightStatusSnapshot {
+    pub checked_at_ms: u64,
+    /// One of: "proxy" | "direct" | "proxy_error"
+    pub status: String,
+    pub ip: Option<String>,
+    pub flag: String,
+    pub country: Option<String>,
+    pub latency_ms: Option<u64>,
+    pub detail: String,
+}
+
+async fn probe_light_latency(client: &Client) -> Option<u64> {
+    let start = Instant::now();
+    match client
+        .get("https://cp.cloudflare.com/generate_204")
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().as_u16() == 204 || resp.status().is_success() => {
+            Some(start.elapsed().as_millis() as u64)
+        }
+        _ => None,
+    }
+}
+
+async fn fetch_light_exit_ip(client: &Client) -> Option<GeoIpInfo> {
+    if let Ok(info) = fetch_cloudflare_trace(client).await {
+        return Some(info);
+    }
+    if let Ok((val, latency)) =
+        fetch_json_with_ua(client, "https://ipwho.is/?lang=zh-CN", None).await
+    {
+        if let Ok(info) = parse_ipwho_json(&val, latency) {
+            return Some(info);
+        }
+    }
+    if let Ok((val, latency)) =
+        fetch_json_with_ua(client, "https://ipinfo.io/json", Some(CURL_USER_AGENT)).await
+    {
+        if let Ok(info) = parse_ipinfo_json(&val, latency) {
+            return Some(info);
+        }
+    }
+    None
+}
+
+#[tauri::command]
+pub async fn check_tray_light(
+    custom_proxy: Option<String>,
+) -> Result<LightStatusSnapshot, String> {
+    let checked_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+
+    let system_proxy = resolve_effective_proxy(custom_proxy.as_deref());
+    let global_client = build_proxy_client(system_proxy.effective_url.as_deref())?;
+
+    let (geo_opt, ping_ms) = tokio::join!(
+        fetch_light_exit_ip(&global_client),
+        probe_light_latency(&global_client),
+    );
+
+    if let Some(geo) = geo_opt {
+        let status = if system_proxy.enabled {
+            "proxy"
+        } else {
+            "direct"
+        };
+        let detail = system_proxy
+            .effective_url
+            .unwrap_or_else(|| "默认路由".to_string());
+        Ok(LightStatusSnapshot {
+            checked_at_ms,
+            status: status.to_string(),
+            ip: Some(geo.ip),
+            flag: geo.flag,
+            country: geo.country,
+            latency_ms: ping_ms.or(Some(geo.latency_ms)),
+            detail,
+        })
+    } else if system_proxy.enabled {
+        Ok(LightStatusSnapshot {
+            checked_at_ms,
+            status: "proxy_error".to_string(),
+            ip: None,
+            flag: "⚠".to_string(),
+            country: None,
+            latency_ms: None,
+            detail: format!(
+                "{} 连接异常",
+                system_proxy.effective_url.unwrap_or_default()
+            ),
+        })
+    } else {
+        Ok(LightStatusSnapshot {
+            checked_at_ms,
+            status: "direct".to_string(),
+            ip: None,
+            flag: "🌐".to_string(),
+            country: None,
+            latency_ms: None,
+            detail: "网络暂不可达".to_string(),
+        })
+    }
+}
+
 #[tauri::command]
 pub async fn get_ip_info(custom_proxy: Option<String>) -> Result<IpSnapshot, String> {
     let checked_at_ms = SystemTime::now()
