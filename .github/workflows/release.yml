@@ -114,8 +114,8 @@ jobs:
   build:
     needs: [prepare]
     if: needs.prepare.outputs.should_release == 'true'
-    fail-fast: false
     strategy:
+      fail-fast: false
       matrix:
         include:
           - platform: macos-latest
