@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "check-my-ip"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "local-ip-address",
  "reqwest 0.12.28",
