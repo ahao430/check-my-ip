@@ -579,6 +579,72 @@ async fn probe_target(
     url: &str,
     is_chatgpt: bool,
 ) -> ProbeTargetResult {
+    if !is_chatgpt {
+        // Request #1 warms up the proxy CONNECT tunnel & TLS handshake.
+        let warm_start = Instant::now();
+        let res1 = client
+            .get(url)
+            .timeout(Duration::from_millis(4500))
+            .send()
+            .await;
+
+        let (cold_code, cold_latency, cold_ok) = match res1 {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                let ok = code == 204 || resp.status().is_success();
+                let latency = warm_start.elapsed().as_millis() as u64;
+                let _ = resp.bytes().await;
+                (code, latency, ok)
+            }
+            Err(_) => {
+                return ProbeTargetResult {
+                    name: name.to_string(),
+                    ok: false,
+                    status_code: None,
+                    latency_ms: None,
+                    note: "不可达".to_string(),
+                };
+            }
+        };
+
+        if !cold_ok {
+            return ProbeTargetResult {
+                name: name.to_string(),
+                ok: false,
+                status_code: Some(cold_code),
+                latency_ms: Some(cold_latency),
+                note: format!("HTTP {}", cold_code),
+            };
+        }
+
+        // Request #2 measures pure HTTP RTT over the reused keep-alive connection,
+        // matching Clash's unified-delay methodology.
+        let rtt_start = Instant::now();
+        let res2 = client
+            .get(url)
+            .timeout(Duration::from_millis(4000))
+            .send()
+            .await;
+
+        let (final_code, final_latency) = match res2 {
+            Ok(resp2) if resp2.status().as_u16() == 204 || resp2.status().is_success() => {
+                let code2 = resp2.status().as_u16();
+                let latency2 = rtt_start.elapsed().as_millis() as u64;
+                let _ = resp2.bytes().await;
+                (code2, latency2)
+            }
+            _ => (cold_code, cold_latency),
+        };
+
+        return ProbeTargetResult {
+            name: name.to_string(),
+            ok: true,
+            status_code: Some(final_code),
+            latency_ms: Some(final_latency),
+            note: format!("{} ms", final_latency),
+        };
+    }
+
     let start = Instant::now();
     let res = client
         .get(url)
@@ -590,22 +656,13 @@ async fn probe_target(
         Ok(resp) => {
             let code = resp.status().as_u16();
             let latency = start.elapsed().as_millis() as u64;
-            let ok = if is_chatgpt {
-                resp.status().is_success()
-            } else {
-                code == 204 || resp.status().is_success()
-            };
-            let note = if is_chatgpt {
-                match code {
-                    200..=299 => "可访问".to_string(),
-                    403 => "受限(403)".to_string(),
-                    429 => "限流(429)".to_string(),
-                    other => format!("HTTP {}", other),
-                }
-            } else if ok {
-                format!("{} ms", latency)
-            } else {
-                format!("HTTP {}", code)
+            let ok = resp.status().is_success();
+            let _ = resp.bytes().await;
+            let note = match code {
+                200..=299 => "可访问".to_string(),
+                403 => "受限(403)".to_string(),
+                429 => "限流(429)".to_string(),
+                other => format!("HTTP {}", other),
             };
             ProbeTargetResult {
                 name: name.to_string(),
@@ -627,11 +684,22 @@ async fn probe_target(
 
 pub fn grade_node_quality(probes: Vec<ProbeTargetResult>) -> NodeQualityInfo {
     let total_count = probes.len();
-    let latencies: Vec<u64> = probes
+    // Average only lightweight 204 probes so high-latency WAF endpoints (ChatGPT)
+    // do not skew the reported node ping.
+    let probe_204_latencies: Vec<u64> = probes
         .iter()
-        .filter(|p| p.ok)
+        .filter(|p| p.ok && p.name != "ChatGPT")
         .filter_map(|p| p.latency_ms)
         .collect();
+    let latencies: Vec<u64> = if !probe_204_latencies.is_empty() {
+        probe_204_latencies
+    } else {
+        probes
+            .iter()
+            .filter(|p| p.ok)
+            .filter_map(|p| p.latency_ms)
+            .collect()
+    };
     let reachable_count = probes.iter().filter(|p| p.ok).count();
     let avg_latency_ms = if latencies.is_empty() {
         None
@@ -1535,8 +1603,8 @@ resolver #3
                 name: "Google".to_string(),
                 ok: true,
                 status_code: Some(204),
-                latency_ms: Some(150),
-                note: "150 ms".to_string(),
+                latency_ms: Some(180),
+                note: "180 ms".to_string(),
             },
             ProbeTargetResult {
                 name: "Cloudflare".to_string(),
@@ -1549,14 +1617,14 @@ resolver #3
                 name: "YouTube".to_string(),
                 ok: true,
                 status_code: Some(204),
-                latency_ms: Some(250),
-                note: "250 ms".to_string(),
+                latency_ms: Some(220),
+                note: "220 ms".to_string(),
             },
             ProbeTargetResult {
                 name: "ChatGPT".to_string(),
                 ok: true,
                 status_code: Some(200),
-                latency_ms: Some(200),
+                latency_ms: Some(950),
                 note: "可访问".to_string(),
             },
         ];

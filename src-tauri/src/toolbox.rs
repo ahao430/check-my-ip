@@ -613,29 +613,73 @@ pub async fn measure_node_stability(
     let total_rounds = rounds.unwrap_or(5).clamp(3, 10);
     let system_proxy = resolve_effective_proxy(custom_proxy.as_deref());
     let client = build_proxy_client(system_proxy.effective_url.as_deref())?;
+
+    // Warm up keep-alive tunnel once so sample #1 does not include cold proxy CONNECT + TLS RTT.
+    let mut active_url = "https://www.gstatic.com/generate_204";
+    if let Ok(resp) = client
+        .get(active_url)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+    {
+        let ok = resp.status().as_u16() == 204 || resp.status().is_success();
+        let _ = resp.bytes().await;
+        if !ok {
+            active_url = "https://cp.cloudflare.com/generate_204";
+            if let Ok(resp2) = client
+                .get(active_url)
+                .timeout(Duration::from_secs(4))
+                .send()
+                .await
+            {
+                let _ = resp2.bytes().await;
+            }
+        }
+    } else {
+        active_url = "https://cp.cloudflare.com/generate_204";
+        if let Ok(resp2) = client
+            .get(active_url)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        {
+            let _ = resp2.bytes().await;
+        }
+    }
+
+    let fallback_url = if active_url == "https://www.gstatic.com/generate_204" {
+        "https://cp.cloudflare.com/generate_204"
+    } else {
+        "https://www.gstatic.com/generate_204"
+    };
+
     let mut samples = Vec::with_capacity(total_rounds as usize);
 
     for i in 0..total_rounds {
         let start = Instant::now();
         let res = client
-            .get("https://cp.cloudflare.com/generate_204")
+            .get(active_url)
             .timeout(Duration::from_secs(4))
             .send()
             .await;
         match res {
             Ok(resp) if resp.status().as_u16() == 204 || resp.status().is_success() => {
-                samples.push(Some(start.elapsed().as_millis() as u64));
+                let elapsed = start.elapsed().as_millis() as u64;
+                let _ = resp.bytes().await;
+                samples.push(Some(elapsed));
             }
             _ => {
                 let start2 = Instant::now();
                 let res2 = client
-                    .get("https://www.gstatic.com/generate_204")
+                    .get(fallback_url)
                     .timeout(Duration::from_secs(4))
                     .send()
                     .await;
                 match res2 {
                     Ok(resp2) if resp2.status().as_u16() == 204 || resp2.status().is_success() => {
-                        samples.push(Some(start2.elapsed().as_millis() as u64));
+                        let elapsed2 = start2.elapsed().as_millis() as u64;
+                        let _ = resp2.bytes().await;
+                        samples.push(Some(elapsed2));
                     }
                     _ => samples.push(None),
                 }

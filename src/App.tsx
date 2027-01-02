@@ -941,8 +941,21 @@ export default function App() {
                   >
                     {customProxy ? "手动" : "端口"}
                   </button>
-                  {snapshot?.proxy_ip && (
-                    <span className="pill">{snapshot.proxy_ip.latency_ms} ms</span>
+                  {(snapshot?.node_quality?.avg_latency_ms ?? snapshot?.proxy_ip?.latency_ms) !==
+                    undefined && (
+                    <span
+                      className="pill"
+                      title={
+                        snapshot?.node_quality?.avg_latency_ms !== null &&
+                        snapshot?.node_quality?.avg_latency_ms !== undefined
+                          ? "统一延迟：预热连接后测得纯 HTTP RTT，与 Clash unified-delay 口径一致"
+                          : "GeoIP 接口冷查询耗时"
+                      }
+                    >
+                      {snapshot?.node_quality?.avg_latency_ms ??
+                        snapshot?.proxy_ip?.latency_ms}{" "}
+                      ms
+                    </span>
                   )}
                 </div>
               </div>
@@ -1158,7 +1171,12 @@ export default function App() {
               {snapshot?.node_quality && (
                 <div className="quality-block">
                   <div className="quality-head">
-                    <span className="sub-label">节点质量 · {snapshot.node_quality.summary}</span>
+                    <span
+                      className="sub-label"
+                      title="统一延迟：预热连接后测得纯 HTTP RTT，剔除 TLS 与代理握手耗时，与 Clash unified-delay 口径一致"
+                    >
+                      节点质量 · {snapshot.node_quality.summary}
+                    </span>
                     <span className={`badge-xs grade-${snapshot.node_quality.grade}`}>
                       {snapshot.node_quality.grade_label}
                     </span>

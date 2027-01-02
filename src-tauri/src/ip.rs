@@ -247,13 +247,11 @@ pub async fn refresh_ip_stream(
     let direct_client = build_direct_client()?;
     let global_client = build_proxy_client(system_proxy.effective_url.as_deref())?;
 
-    // Kick off secondary diagnostics concurrently right away.
+    // Kick off secondary diagnostics concurrently right away (defer node quality until
+    // after primary IPv4 completes so it does not compete with initial tunnel traffic).
     let v6_direct = direct_client.clone();
     let v6_global = global_client.clone();
     let v6_handle = tokio::spawn(async move { fetch_public_ipv6(&v6_direct, &v6_global).await });
-
-    let q_global = global_client.clone();
-    let q_handle = tokio::spawn(async move { measure_node_quality(&q_global).await });
 
     let dns_global = global_client.clone();
     let dns_handle = tokio::spawn(async move { fetch_dns_exit(&dns_global).await });
@@ -316,6 +314,9 @@ pub async fn refresh_ip_stream(
             None => None,
         }
     };
+
+    let q_global = global_client.clone();
+    let q_handle = tokio::spawn(async move { measure_node_quality(&q_global).await });
 
     let (ip_purity, v6_join, q_join, dns_join, g_join) =
         tokio::join!(purity_fut, v6_handle, q_handle, dns_handle, g_handle);
@@ -384,19 +385,45 @@ pub struct LightStatusSnapshot {
     pub detail: String,
 }
 
-async fn probe_light_latency(client: &Client) -> Option<u64> {
-    let start = Instant::now();
+async fn warm_probe_204(client: &Client, url: &str) -> Option<u64> {
+    // Request #1 warms up the proxy CONNECT tunnel & TLS handshake.
+    let warm_start = Instant::now();
+    let resp1 = client
+        .get(url)
+        .timeout(Duration::from_millis(4500))
+        .send()
+        .await
+        .ok()?;
+    let code1 = resp1.status().as_u16();
+    let ok1 = code1 == 204 || resp1.status().is_success();
+    let cold_ms = warm_start.elapsed().as_millis() as u64;
+    let _ = resp1.bytes().await;
+    if !ok1 {
+        return None;
+    }
+
+    // Request #2 measures pure HTTP RTT over the reused keep-alive connection.
+    let rtt_start = Instant::now();
     match client
-        .get("https://cp.cloudflare.com/generate_204")
-        .timeout(Duration::from_secs(4))
+        .get(url)
+        .timeout(Duration::from_millis(4000))
         .send()
         .await
     {
-        Ok(resp) if resp.status().as_u16() == 204 || resp.status().is_success() => {
-            Some(start.elapsed().as_millis() as u64)
+        Ok(resp2) if resp2.status().as_u16() == 204 || resp2.status().is_success() => {
+            let rtt_ms = rtt_start.elapsed().as_millis() as u64;
+            let _ = resp2.bytes().await;
+            Some(rtt_ms)
         }
-        _ => None,
+        _ => Some(cold_ms),
     }
+}
+
+async fn probe_light_latency(client: &Client) -> Option<u64> {
+    if let Some(ms) = warm_probe_204(client, "https://www.gstatic.com/generate_204").await {
+        return Some(ms);
+    }
+    warm_probe_204(client, "https://cp.cloudflare.com/generate_204").await
 }
 
 async fn fetch_light_exit_ip(client: &Client) -> Option<GeoIpInfo> {
@@ -1304,6 +1331,8 @@ pub fn parse_cloudflare_trace(text: &str, latency_ms: u64) -> Result<GeoIpInfo, 
 pub(crate) fn build_direct_client() -> Result<Client, String> {
     Client::builder()
         .no_proxy()
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(30))
         .redirect(Policy::limited(5))
         .user_agent(BROWSER_USER_AGENT)
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
@@ -1313,6 +1342,8 @@ pub(crate) fn build_direct_client() -> Result<Client, String> {
 
 pub(crate) fn build_proxy_client(proxy_url: Option<&str>) -> Result<Client, String> {
     let mut builder = Client::builder()
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(30))
         .redirect(Policy::limited(5))
         .user_agent(BROWSER_USER_AGENT)
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS));
